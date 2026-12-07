@@ -332,3 +332,38 @@ y≈730  意见反馈  y≈766 检查更新  y≈810 退出登录
 - 仍保留偏移自适应与 `state.json` 记忆，App 再改版也能自校准；
 - 点击方式改为 `Move(y-14) → Move(y) → 按下抬起`（先悬停再点，Electron 菜单更可靠），且失败时同位置补点一次；
 - 名称区域点击后不再重复抢前台（避免打断弹出菜单）。
+---
+
+## 20. 仓库与发布（2026-12-07）
+
+目录已按可发布结构整理，并初始化了本地 Git 仓库（分支 `main`）。
+
+### 不会提交的内容（`.gitignore`）
+
+| 路径 | 原因 |
+|---|---|
+| `data/` | 运行日志 `checkin.log`、调试截图 `debug/*.png`，属于本机运行数据 |
+| `*.log` | 同上 |
+| `app/state.json` | 菜单偏移自学习结果，每台机器不同 |
+| `*.zip` / `*.7z` | 打包产物 |
+| `Thumbs.db`、`.vscode/`、`.idea/` | 系统/编辑器垃圾 |
+
+首次运行时会自动重建 `data/` 与 `state.json`，无需预先创建。
+
+### 推送到 GitHub
+
+在仓库目录执行（把 URL 换成你自己的）：
+
+```bash
+git remote add origin https://github.com/<你的账号>/workbuddy-auto-checkin.git
+git push -u origin main
+```
+
+使用 SSH 则：
+
+```bash
+git remote add origin git@github.com:<你的账号>/workbuddy-auto-checkin.git
+git push -u origin main
+```
+
+> 若使用 HTTPS，第一次推送会弹出浏览器/GCM 授权窗口，登录一次后续即可免密。
