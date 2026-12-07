@@ -1,0 +1,510 @@
+﻿<#
+  WorkBuddy 每日签到 - 本地自动化脚本（v7 流程修正版）
+  流程（按用户实际界面行为）：
+    * 签到页不是默认存在的轮播页，必须先「名称区域 -> Buddy加油站」才会出现
+    * 因此：点名称区域 -> 点 Buddy加油站 -> 立刻点签到按钮（不再点轮播圆点）
+    * 复验：点名称区域 -> 点 Buddy加油站 -> 看按钮是否已变成「今日已领取」
+  其它：随机时序 ±N 秒、失败自动重试（+20 分钟，最多 3 次）、失败自动截图
+  用法：
+    powershell -NoProfile -ExecutionPolicy Bypass -File workbuddy-checkin.ps1 [-DryRun] [-Force] [-Now] [-Retry N]
+  退出码：0 成功/已领取  1 启动失败  3 无法置前  4 识别失败  5 领取失败
+#>
+[CmdletBinding()]
+param([switch]$DryRun, [switch]$Force, [switch]$Now, [int]$Retry = 0)
+
+$ErrorActionPreference = 'Stop'
+$ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path   # app\
+$RootDir    = Split-Path -Parent $ScriptDir                     # 安装根目录
+$DataDir    = Join-Path $RootDir 'data'
+$LogFile    = Join-Path $DataDir 'checkin.log'
+$ConfigFile = Join-Path $ScriptDir 'config.json'
+$ExePath    = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\WorkBuddy.exe'
+$RetryTask  = 'WorkBuddyRetry'
+$MaxRetry   = 3
+if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+
+function Get-Config {
+  $def = [pscustomobject]@{ Time = '09:00'; JitterSeconds = 30 }
+  if (-not (Test-Path -LiteralPath $ConfigFile)) { return $def }
+  try {
+    $j = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $j.Time) { return $def }
+    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = 30 }
+    return $j
+  } catch { return $def }
+}
+
+function Write-Log {
+  param([string]$Message, [string]$Level = 'INFO')
+  $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+  Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+  Write-Host $line
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public class WB {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, IntPtr e);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+  [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+  [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+  [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr o);
+  [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr dc, int x, int y);
+  [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr d, int dx, int dy, int w, int h, IntPtr s, int sx, int sy, uint rop);
+  [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+
+  public static IntPtr FindWindow(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      int len = GetWindowTextLength(h);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      if (sb.ToString() != title) return true;
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
+      found = h;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  public static bool ForceForeground(IntPtr h) {
+    if (h == IntPtr.Zero) return false;
+    if (IsIconic(h)) ShowWindow(h, 9);
+    uint pid;
+    IntPtr fg = GetForegroundWindow();
+    uint fgThread = GetWindowThreadProcessId(fg, out pid);
+    uint myThread = GetCurrentThreadId();
+    uint targetThread = GetWindowThreadProcessId(h, out pid);
+    bool a1 = AttachThreadInput(myThread, fgThread, true);
+    bool a2 = AttachThreadInput(myThread, targetThread, true);
+    BringWindowToTop(h);
+    bool ok = SetForegroundWindow(h);
+    if (a2) AttachThreadInput(myThread, targetThread, false);
+    if (a1) AttachThreadInput(myThread, fgThread, false);
+    Thread.Sleep(250);
+    return GetForegroundWindow() == h;
+  }
+
+  public static void Move(int x, int y) {
+    SetCursorPos(x, y);
+  }
+
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    Thread.Sleep(50);
+    mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+    Thread.Sleep(50);
+    mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+  }
+
+  public static void Esc() {
+    keybd_event(0x1B, 0, 0, IntPtr.Zero);
+    Thread.Sleep(25);
+    keybd_event(0x1B, 0, 2, IntPtr.Zero);
+    Thread.Sleep(120);
+  }
+
+  public static IntPtr Grab(IntPtr hwnd, out int w, out int h, out IntPtr screenDc, out IntPtr bmp) {
+    RECT r;
+    GetWindowRect(hwnd, out r);
+    w = r.Right - r.Left; h = r.Bottom - r.Top;
+    screenDc = GetDC(IntPtr.Zero);
+    IntPtr mem = CreateCompatibleDC(screenDc);
+    bmp = CreateCompatibleBitmap(screenDc, w, h);
+    SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screenDc, r.Left, r.Top, 0x00CC0020);
+    return mem;
+  }
+
+  public static void ReleaseBitmap(IntPtr mem, IntPtr screenDc, IntPtr bmp) {
+    DeleteObject(bmp); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screenDc);
+  }
+
+  public static int R(IntPtr dc, int x, int y) { return (int)(GetPixel(dc, x, y) & 0xFF); }
+  public static int G(IntPtr dc, int x, int y) { return (int)((GetPixel(dc, x, y) >> 8) & 0xFF); }
+  public static int B(IntPtr dc, int x, int y) { return (int)((GetPixel(dc, x, y) >> 16) & 0xFF); }
+}
+'@ -ErrorAction Stop
+
+[void][WB]::SetProcessDPIAware()
+
+function Invoke-Capture {
+  param([string]$CommandLine)
+  $old = $ErrorActionPreference
+  $ErrorActionPreference = 'SilentlyContinue'
+  try {
+    $out = & cmd.exe /c "$CommandLine 2>&1"
+    return @{ Code = $LASTEXITCODE; Out = (($out | Out-String).Trim()) }
+  } catch { return @{ Code = -1; Out = "$_" } } finally { $ErrorActionPreference = $old }
+}
+
+function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
+
+function Get-AppWindow { [WB]::FindWindow('WorkBuddy') }
+
+function Start-App {
+  if (-not (Test-Path -LiteralPath $ExePath)) { Write-Log "找不到可执行文件：$ExePath" 'ERROR'; return $false }
+  Write-Log "WorkBuddy 未运行，正在启动…"
+  Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath)
+  for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 2
+    if (Get-AppWindow) { Write-Log ("窗口已出现（约 {0} 秒）" -f (($i+1)*2)); return $true }
+  }
+  Write-Log "启动后 60 秒仍未检测到窗口" 'ERROR'
+  return $false
+}
+
+function Get-Rect($hwnd) {
+  $r = New-Object WB+RECT
+  [void][WB]::GetWindowRect($hwnd, [ref]$r)
+  return $r
+}
+
+# 侧栏固定控件（相对窗口高度）
+function Get-Layout($rect) {
+  $h = $rect.Bottom - $rect.Top
+  return @{
+    AccountY = [int]($h - 30)     # 左下名称/头像区域
+    FuelY    = [int]($h - 387)    # 弹出菜单里的 Buddy加油站（V5.11.3 实测 511 @H=898）
+    BandY0   = [int]($h - 122)    # 卡片按钮带扫描范围
+    BandY1   = [int]($h - 62)
+    TealY0   = [int]($h - 205)    # 「100 积分」文字区
+    TealY1   = [int]($h - 88)
+  }
+}
+
+# 分析卡片：是否签到页（青色 100 积分）+ 按钮状态
+function Analyze-Card($hwnd, $layout) {
+  $w = 0; $h = 0; $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
+  $mem = [WB]::Grab($hwnd, [ref]$w, [ref]$h, [ref]$sd, [ref]$bm)
+
+  # 1) 青色（品牌色 64,209,179）—— 签到页特征「每日可领 100 积分」
+  $teal = 0
+  for ($y = $layout.TealY0; $y -le $layout.TealY1; $y += 3) {
+    for ($x = 10; $x -le 300; $x += 3) {
+      if ([WB]::R($mem, $x, $y) -lt 120 -and [WB]::G($mem, $x, $y) -ge 185 -and
+          [WB]::B($mem, $x, $y) -ge 140 -and [WB]::B($mem, $x, $y) -le 205) { $teal++ }
+    }
+  }
+
+  # 2) 按钮带：按行密度判断（底色占多数，文字占少数）
+  $xs = @(); for ($x = 160; $x -le 280; $x += 3) { $xs += $x }
+  $n = $xs.Count
+  $lightRows = @(); $darkRows = @()
+  for ($y = $layout.BandY0; $y -le $layout.BandY1; $y += 1) {
+    $nl = 0; $nd = 0
+    foreach ($x in $xs) {
+      $r = [WB]::R($mem, $x, $y)
+      if ($r -ge 228 -and $r -le 245) { $nl++ }
+      elseif ($r -lt 90) { $nd++ }
+    }
+    if (($nl / $n) -ge 0.45) { $lightRows += $y }
+    if (($nd / $n) -ge 0.45) { $darkRows += $y }
+  }
+
+  $bandX = 0
+  $rowsForX = if ($lightRows.Count -ge 8) { $lightRows } elseif ($darkRows.Count -ge 8) { $darkRows } else { @() }
+  if ($rowsForX.Count -gt 0) {
+    $vals = @()
+    foreach ($y in $rowsForX) {
+      foreach ($x in $xs) {
+        $r = [WB]::R($mem, $x, $y)
+        if (($r -ge 228 -and $r -le 245) -or $r -lt 90) { $vals += $x }
+      }
+    }
+    if ($vals.Count -gt 0) {
+      $sorted = $vals | Sort-Object
+      $bandX = [int]$sorted[[int]($sorted.Count / 2)]
+    }
+  }
+
+  # 3) 失败时留证
+  if (($lightRows.Count -lt 8) -and ($darkRows.Count -lt 8)) {
+    try {
+      if (-not ('System.Drawing.Bitmap' -as [type])) { Add-Type -AssemblyName System.Drawing }
+      $img = [System.Drawing.Image]::FromHbitmap($bm)
+      $file = Join-Path $DataDir ("debug-unknown-{0}.png" -f (Get-Date -Format 'HHmmss'))
+      $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
+      Write-Log "识别不到按钮，已存截图：$file" 'WARN'
+    } catch { }
+  }
+
+  [WB]::ReleaseBitmap($mem, $sd, $bm)
+
+  $rez = @{
+    Teal = $teal; IsSignPage = ($teal -ge 12)
+    ButtonState = 'unknown'; ButtonY = 0; ButtonX = 215
+    ButtonDark = $darkRows.Count; ButtonLight = $lightRows.Count
+  }
+  if ($darkRows.Count -ge 8) {
+    $rez.ButtonState = 'enabled'
+    $rez.ButtonY = [int]((($darkRows | Measure-Object -Minimum).Minimum + ($darkRows | Measure-Object -Maximum).Maximum) / 2)
+    if ($bandX -gt 0) { $rez.ButtonX = $bandX }
+  } elseif ($lightRows.Count -ge 8) {
+    $rez.ButtonState = 'disabled'
+    $rez.ButtonY = [int]((($lightRows | Measure-Object -Minimum).Minimum + ($lightRows | Measure-Object -Maximum).Maximum) / 2)
+    if ($bandX -gt 0) { $rez.ButtonX = $bandX }
+  }
+  return $rez
+}
+
+# 不改变窗口焦点的“真实点击”：先两段移动到位（触发悬停），再按下抬起
+function Click-Raw($hwnd, $relX, $relY, $label) {
+  $r = Get-Rect $hwnd
+  $x = $r.Left + $relX; $y = $r.Top + $relY
+  [WB]::Move($x, ($y - 14))
+  Start-Sleep -Milliseconds 90
+  [WB]::Move($x, $y)
+  Start-Sleep -Milliseconds 120
+  [WB]::ClickAt($x, $y)
+  Start-Sleep -Milliseconds 250
+  Write-Log ("原始点击 {0} 窗口内({1},{2})" -f $label, $relX, $relY)
+  return $true
+}
+
+function Click-Rel($hwnd, $relX, $relY, $label) {
+  if (-not [WB]::ForceForeground($hwnd)) { Write-Log "置前失败（$label）" 'WARN'; return $false }
+  $r = Get-Rect $hwnd
+  [WB]::ClickAt(($r.Left + $relX), ($r.Top + $relY))
+  Start-Sleep -Milliseconds 250
+  Write-Log ("点击 {0} 窗口内({1},{2})" -f $label, $relX, $relY)
+  return $true
+}
+
+# 记住「Buddy加油站」相对 H-404 的实测偏移（菜单随版本/条数会变）
+$StateFile = Join-Path $ScriptDir 'state.json'
+function Get-State {
+  if (-not (Test-Path -LiteralPath $StateFile)) { return [pscustomobject]@{ FuelOffset = 0 } }
+  try {
+    $s = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $s.FuelOffset) { $s | Add-Member -NotePropertyName FuelOffset -NotePropertyValue 0 -Force }
+    return $s
+  } catch { return [pscustomobject]@{ FuelOffset = 0 } }
+}
+function Save-State($s) {
+  try { [System.IO.File]::WriteAllText($StateFile, ($s | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+}
+
+# 名称区域 -> Buddy加油站（签到页只能这样被唤出）
+# 菜单项位置会漂移，因此按「候选偏移列表」逐个尝试，命中即记住
+function Open-Fuel($hwnd, $layout) {
+  $saved = [int](Get-State).FuelOffset
+  $cands = @()
+  $pool = if ($DryRun) { @($saved, 0) } else { @($saved, 0, -18, 18, -36, 36, -54, 54, -72, 72) }
+  foreach ($o in $pool) { if ($cands -notcontains $o) { $cands += $o } }
+
+  $info = $null
+  foreach ($off in $cands) {
+    [WB]::Esc()                      # 归位：避免菜单已展开时点名称区域反而收起
+    Start-Sleep -Milliseconds 150
+    if (-not (Click-Rel $hwnd 60 $layout.AccountY '名称区域')) { continue }
+    Start-Sleep -Milliseconds 700
+    $fuelY = [int]($layout.FuelY + $off)
+    [void](Click-Raw $hwnd 75 $fuelY ("Buddy加油站(偏移{0})" -f $off))
+    Start-Sleep -Milliseconds 900
+    $info = Analyze-Card $hwnd $layout
+
+    # 首次点击常被“悬停/聚焦”吃掉：同一位置再点一次
+    if (-not $info.IsSignPage) {
+      [void](Click-Raw $hwnd 75 $fuelY ("Buddy加油站补点(偏移{0})" -f $off))
+      Start-Sleep -Milliseconds 900
+      $info = Analyze-Card $hwnd $layout
+    }
+    Write-Log ("偏移 {0}：签到页={1}(teal={2}) 按钮={3}" -f $off, $info.IsSignPage, $info.Teal, $info.ButtonState)
+    if ($info.IsSignPage) {
+      if ($off -ne $saved) {
+        Save-State ([pscustomobject]@{ FuelOffset = $off })
+        Write-Log ("已记住菜单偏移：{0}（下次直接用）" -f $off)
+      }
+      return $info
+    }
+  }
+  if (-not $info) {
+    $info = @{ Teal = 0; IsSignPage = $false; ButtonState = 'unknown'; ButtonY = 0; ButtonX = 215; ButtonDark = 0; ButtonLight = 0 }
+  }
+  return $info
+}
+
+function Save-DebugShot($hwnd, $tag) {
+  try {
+    if (-not ('System.Drawing.Bitmap' -as [type])) { Add-Type -AssemblyName System.Drawing }
+    $w = 0; $h = 0; $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
+    $mem = [WB]::Grab($hwnd, [ref]$w, [ref]$h, [ref]$sd, [ref]$bm)
+    $img = [System.Drawing.Image]::FromHbitmap($bm)
+    $file = Join-Path $DataDir ("debug-{0}-{1}.png" -f $tag, (Get-Date -Format 'HHmmss'))
+    $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
+    [WB]::ReleaseBitmap($mem, $sd, $bm)
+    Write-Log "已保存截图：$file"
+    return $file
+  } catch { Write-Log "截图失败：$_" 'WARN'; return '' }
+}
+
+function Register-Retry($nextRetry) {
+  if ($DryRun) { return }
+  if ($nextRetry -ge $MaxRetry) { Write-Log "已达最大重试次数（$MaxRetry）" 'WARN'; return }
+  $when = (Get-Date).AddMinutes(20)
+  $ps1 = Join-Path $ScriptDir 'workbuddy-checkin.ps1'
+  $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$ps1"" -Now -Retry $nextRetry"
+  $st = $when.ToString('HH:mm')
+  $attempts = @(
+    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('yyyy/MM/dd')) /F",
+    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('MM/dd/yyyy')) /F",
+    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /F"
+  )
+  foreach ($cmd in $attempts) {
+    $r = Invoke-Capture $cmd
+    if ($r.Code -eq 0) { Write-Log ("已安排一次性重试：{0}（第 {1}/{2} 次）" -f $st, $nextRetry, $MaxRetry); return }
+    Write-Log ("重试命令失败[{0}]：{1}" -f $r.Code, $r.Out) 'WARN'
+  }
+  Write-Log "安排重试全部失败" 'ERROR'
+}
+
+function Restore-Foreground($prev) { if ($prev -ne [IntPtr]::Zero) { [void][WB]::ForceForeground($prev) } }
+
+# ---------------- 主流程 ----------------
+$cfg = Get-Config
+Write-Log "=== 开始$(if($DryRun){'（DryRun）'}) Retry=$Retry Now=$Now ==="
+
+# 随机时序
+if (-not $Now -and -not $DryRun -and $Retry -eq 0 -and $cfg.JitterSeconds -gt 0) {
+  try {
+    $target = [datetime]::Today.Add([timespan]::Parse($cfg.Time))
+    $off = Get-Random -Minimum (-1 * [int]$cfg.JitterSeconds) -Maximum ([int]$cfg.JitterSeconds + 1)
+    $target = $target.AddSeconds($off)
+    $wait = [int](($target - (Get-Date)).TotalSeconds)
+    if ($wait -gt 0 -and $wait -le 240) {
+      Write-Log ("随机时序：目标 {0}（偏移 {1}s），等待 {2}s" -f $target.ToString('HH:mm:ss'), $off, $wait)
+      Start-Sleep -Seconds $wait
+    } else {
+      Write-Log ("随机时序：目标 {0}，已过时间，直接执行" -f $target.ToString('HH:mm:ss'))
+    }
+  } catch { Write-Log "随机时序计算失败：$_" 'WARN' }
+}
+
+$prevFg = [WB]::GetForegroundWindow()
+
+$hwnd = Get-AppWindow
+if (-not $hwnd) {
+  if ($DryRun) { Write-Log "WorkBuddy 未运行（DryRun 不启动）" 'WARN'; exit 2 }
+  if (-not (Start-App)) { exit 1 }
+  $hwnd = Get-AppWindow
+}
+
+if (-not [WB]::ForceForeground($hwnd)) {
+  Write-Log "无法切换到前台（锁屏/被阻止），本轮跳过" 'WARN'
+  Register-Retry ($Retry + 1)
+  exit 3
+}
+
+$r = Get-Rect $hwnd
+$layout = Get-Layout $r
+Write-Log ("窗口 {0},{1} 尺寸 {2}x{3}" -f $r.Left, $r.Top, ($r.Right-$r.Left), ($r.Bottom-$r.Top))
+
+[WB]::Esc()
+Start-Sleep -Milliseconds 150
+
+# 唤出签到页：名称区域 -> 加油站（自适应偏移）
+$info = Open-Fuel $hwnd $layout
+if ($info) {
+  Write-Log ("唤出结果：签到页={0}(teal={1}) 按钮={2} y={3} x={4} (dark={5}, light={6})" -f `
+    $info.IsSignPage, $info.Teal, $info.ButtonState, $info.ButtonY, $info.ButtonX, $info.ButtonDark, $info.ButtonLight)
+}
+
+if (-not $info.IsSignPage) {
+  [void](Save-DebugShot $hwnd 'nofuel')
+  Write-Log "没能唤出签到页，本轮放弃" 'ERROR'
+  Register-Retry ($Retry + 1)
+  Restore-Foreground $prevFg
+  exit 4
+}
+
+if ($info.ButtonState -eq 'disabled' -and -not $Force) {
+  Write-Log "今日已领取，无需操作"
+  Write-Log "=== 结束（already-claimed） ==="
+  [void](Invoke-Quiet "schtasks /Delete /TN $RetryTask /F")
+  Restore-Foreground $prevFg
+  exit 0
+}
+
+if ($DryRun) {
+  Write-Log "DryRun：当前状态 $($info.ButtonState)，跳过点击"
+  Write-Log "=== 结束（dry-run） ==="
+  Restore-Foreground $prevFg
+  exit 0
+}
+
+# 领取：立刻点按钮（不再点轮播圆点）
+$ok = $false
+for ($attempt = 1; $attempt -le 2; $attempt++) {
+  if ($attempt -gt 1) {
+    $info = Open-Fuel $hwnd $layout
+    Write-Log ("重试前状态：签到页={0} 按钮={1}" -f $info.IsSignPage, $info.ButtonState)
+  }
+  if ($info.ButtonState -eq 'disabled') { $ok = $true; break }
+  if ($info.ButtonState -ne 'enabled') { Start-Sleep -Seconds 2; continue }
+
+  $btnY = if ($info.ButtonY -gt 0) { $info.ButtonY } else { [int]($layout.BandY0 + 30) }
+  $btnX = if ($info.ButtonX -gt 0) { $info.ButtonX } else { 215 }
+  if (-not [WB]::ForceForeground($hwnd)) { Start-Sleep -Seconds 2; continue }
+  $r = Get-Rect $hwnd
+  [WB]::ClickAt(($r.Left + $btnX), ($r.Top + $btnY))
+  Write-Log ("第 {0} 次点击领取：({1},{2})" -f $attempt, $btnX, $btnY)
+  Start-Sleep -Seconds 5
+
+  # 复验：同样走 名称区域 -> 加油站
+  $after = Open-Fuel $hwnd $layout
+  Write-Log ("复验：签到页={0} 按钮={1} (dark={2}, light={3})" -f $after.IsSignPage, $after.ButtonState, $after.ButtonDark, $after.ButtonLight)
+
+  $probe = 0
+  while ($after.ButtonState -eq 'unknown' -and $probe -lt 2) {
+    $probe++
+    Start-Sleep -Seconds 3
+    $after = Open-Fuel $hwnd $layout
+    Write-Log ("复验(补{0})：签到页={1} 按钮={2} (dark={3}, light={4})" -f $probe, $after.IsSignPage, $after.ButtonState, $after.ButtonDark, $after.ButtonLight)
+  }
+  if ($after.ButtonState -eq 'disabled') { $ok = $true; break }
+  if ($attempt -lt 2) { Start-Sleep -Seconds 4 }
+}
+
+if ($ok) {
+  Write-Log "领取成功（按钮已变「今日已领取」）"
+  Write-Log "=== 结束（success） ==="
+  [void](Invoke-Quiet "schtasks /Delete /TN $RetryTask /F")
+  Restore-Foreground $prevFg
+  exit 0
+}
+
+[void](Save-DebugShot $hwnd 'unconfirmed')
+Write-Log "本轮未确认成功，交给后续重试" 'ERROR'
+Register-Retry ($Retry + 1)
+Write-Log "=== 结束（failed） ==="
+Restore-Foreground $prevFg
+exit 5
