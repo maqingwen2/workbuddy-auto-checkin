@@ -1,7 +1,9 @@
 ﻿<#
-  WorkBuddy 签到控制台（回退版：PowerShell 直接运行，无 exe）
-  功能：托盘常驻（关闭窗口只隐藏）/ 开关自动签到 / 改时间 / 随机浮动 / 立即执行 / 状态与日志
-  用法：双击「启动.cmd」；或
+  WorkBuddy / 豆包 双签到控制台（WinForms，便携版）
+  - 左右两个区域，各自独立：状态 / 开关 / 时间 / 随机浮动 / 立即执行
+  - 历史记录合并展示（带来源列），日志预览可按来源过滤
+  - 托盘常驻：关闭窗口只隐藏，托盘右键退出才真正退出（同时关闭两个自动任务）
+  用法：由「启动.cmd」启动；或
         powershell -NoProfile -ExecutionPolicy Bypass -STA -File app\gui.ps1 [-AutoInstall]
   调试：-SelfTest / -SmokeTest / -BuildOnly / -AutoClose N
 #>
@@ -16,98 +18,112 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptDir     = Split-Path -Parent $MyInvocation.MyCommand.Path   # app\
-$RootDir       = Split-Path -Parent $ScriptDir                     # 安装根目录
-$CheckinScript = Join-Path $ScriptDir 'workbuddy-checkin.ps1'
-$IconDir       = Join-Path $ScriptDir 'icons'
-$DataDir       = Join-Path $RootDir 'data'
-$LogFile       = Join-Path $DataDir 'checkin.log'
-$ConfigFile    = Join-Path $ScriptDir 'config.json'
-$TaskName      = 'WorkBuddyDailyCheckin'
-$RetryTask     = 'WorkBuddyRetry'
-
+$ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RootDir    = Split-Path -Parent $ScriptDir
+$DataDir    = Join-Path $RootDir 'data'
+$IconDir    = Join-Path $ScriptDir 'icons'
 if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
 
-# ---------------- 基础工具 ----------------
-function Invoke-Quiet {
+# ---------------- 目标定义 ----------------
+$Targets = @(
+  [pscustomobject]@{
+    Key = 'workbuddy'; Name = 'WorkBuddy'; Task = 'WorkBuddyDailyCheckin'; Retry = 'WorkBuddyRetry'
+    Script = (Join-Path $ScriptDir 'workbuddy-checkin.ps1'); Config = (Join-Path $ScriptDir 'config.json')
+    Log = (Join-Path $DataDir 'checkin.log'); DefTime = '09:00'; DefJitter = 30
+  },
+  [pscustomobject]@{
+    Key = 'doubao'; Name = '豆包'; Task = 'DoubaoDailyCheckin'; Retry = 'DoubaoRetry'
+    Script = (Join-Path $ScriptDir 'doubao-checkin.ps1'); Config = (Join-Path $ScriptDir 'doubao.json')
+    Log = (Join-Path $DataDir 'doubao.log'); DefTime = '09:30'; DefJitter = 60
+  }
+)
+
+function Get-Target([string]$key) { $Targets | Where-Object { $_.Key -eq $key } | Select-Object -First 1 }
+
+function Invoke-Capture {
   param([string]$CommandLine)
   $old = $ErrorActionPreference
   $ErrorActionPreference = 'SilentlyContinue'
-  try { $null = cmd.exe /c "$CommandLine 2>&1"; return $LASTEXITCODE }
-  catch { return -1 } finally { $ErrorActionPreference = $old }
-}
-
-function Get-Config {
-  $def = [pscustomobject]@{ Time = '09:00'; JitterSeconds = 30 }
-  if (-not (Test-Path -LiteralPath $ConfigFile)) { return $def }
   try {
-    $j = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $out = & cmd.exe /c "$CommandLine 2>&1"
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = (($out | Out-String).Trim()) }
+  } catch { return [pscustomobject]@{ Code = -1; Out = "$_" } } finally { $ErrorActionPreference = $old }
+}
+function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
+
+function Get-Config($t) {
+  $def = [pscustomobject]@{ Time = $t.DefTime; JitterSeconds = $t.DefJitter }
+  if (-not (Test-Path -LiteralPath $t.Config)) { return $def }
+  try {
+    $j = Get-Content -LiteralPath $t.Config -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $j.Time) { return $def }
-    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = 30 }
+    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = $t.DefJitter }
     return $j
   } catch { return $def }
 }
 
-function Save-Config($time, $jitter) {
+function Save-Config($t, $time, $jitter) {
   $obj = [pscustomobject]@{ Time = $time; JitterSeconds = [int]$jitter }
-  [System.IO.File]::WriteAllText($ConfigFile, ($obj | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($true)))
+  [System.IO.File]::WriteAllText($t.Config, ($obj | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 }
 
-# 任务触发时间 = 目标时间 - 1 分钟（给 ±jitter 的提前量留空间）
 function Get-TriggerTime($time, $jitter) {
   if ([int]$jitter -le 0) { return $time }
   try { return ([datetime]::ParseExact($time, 'HH:mm', $null)).AddMinutes(-1).ToString('HH:mm') }
   catch { return $time }
 }
 
-function Get-RunBlocks {
-  if (-not (Test-Path -LiteralPath $LogFile)) { return @() }
+function Get-RunBlocks([string]$logPath, [string]$source) {
+  if (-not (Test-Path -LiteralPath $logPath)) { return @() }
   $blocks = @(); $cur = $null
-  foreach ($line in (Get-Content -LiteralPath $LogFile -Encoding UTF8)) {
+  foreach ($line in (Get-Content -LiteralPath $logPath -Encoding UTF8)) {
     if ($line -match '^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \[INFO\] === 开始') {
       if ($cur) { $blocks += $cur }
-      $cur = [pscustomobject]@{ Date = $matches[1]; Start = $matches[2]; Result = 'running'; Detail = @() }
+      $cur = [pscustomobject]@{ Date = $matches[1]; Start = $matches[2]; Result = 'running'; Source = $source }
       continue
     }
     if (-not $cur) { continue }
     if ($line -match '=== 结束（([a-z\-]+)）') { $cur.Result = $matches[1] }
-    if ($line -match '\[\w+\] (.+)$') { $cur.Detail += $matches[1] }
   }
   if ($cur) { $blocks += $cur }
-  return $blocks
+  return @($blocks)
 }
 
 function Get-DailySummary($Blocks) {
-  $byDate = @{}
+  $byKey = @{}
   foreach ($b in $Blocks) {
-    if (-not $byDate.ContainsKey($b.Date)) { $byDate[$b.Date] = @() }
-    $byDate[$b.Date] = @($byDate[$b.Date]) + $b
+    $k = "$($b.Source)|$($b.Date)"
+    if (-not $byKey.ContainsKey($k)) { $byKey[$k] = @() }
+    $byKey[$k] = @($byKey[$k]) + $b
   }
   $rows = @()
-  foreach ($date in ($byDate.Keys | Sort-Object -Descending)) {
-    $list = @($byDate[$date] | Sort-Object Start)
+  foreach ($k in $byKey.Keys) {
+    $parts = $k -split '\|'
+    $src = $parts[0]; $date = $parts[1]
+    $list = @($byKey[$k] | Sort-Object Start)
     $ok = $list | Where-Object { $_.Result -eq 'success' } | Select-Object -First 1
     $claimed = $list | Where-Object { $_.Result -eq 'already-claimed' } | Select-Object -First 1
-    $fail = ($list | Where-Object { $_.Result -in @('failed','unknown') }).Count
+    $fail = ($list | Where-Object { $_.Result -in @('failed', 'unknown') }).Count
     $status = '未成功'; $time = ''; $detail = ''
     if ($ok) {
-      $status = '已领取'; $time = $ok.Start.Substring(0,5)
+      $status = '已领取'; $time = $ok.Start.Substring(0, 5)
       $detail = if ($fail -gt 0) { "共 $($list.Count) 次运行，含 $fail 次失败后成功" } else { "共 $($list.Count) 次运行" }
     } elseif ($claimed) {
-      $status = '已领取'; $time = $claimed.Start.Substring(0,5); $detail = '检测到已领取（无需操作）'
+      $status = '已领取'; $time = $claimed.Start.Substring(0, 5); $detail = '检测到已领取（无需操作）'
     } elseif ($list.Count -gt 0) {
       $status = '失败'
-      $first = $list[0].Start; if ($first) { $time = $first.Substring(0,5) }
+      $first = $list[0].Start
+      if ($first) { $time = $first.Substring(0, 5) }
       $detail = "共 $($list.Count) 次运行均未成功"
     }
-    $rows += [pscustomobject]@{ Date = $date; Status = $status; Time = $time; Runs = $list.Count; Detail = $detail }
+    $rows += [pscustomobject]@{ Source = $src; Date = $date; Status = $status; Time = $time; Runs = $list.Count; Detail = $detail }
   }
   return @($rows)
 }
 
-function Get-TaskInfo {
+function Get-TaskInfo($t) {
   $raw = $null
-  $taskFile = Join-Path $env:WINDIR "System32\Tasks\$TaskName"
+  $taskFile = Join-Path $env:WINDIR "System32\Tasks\$($t.Task)"
   if (Test-Path -LiteralPath $taskFile) {
     try { $raw = Get-Content -LiteralPath $taskFile -Raw -ErrorAction Stop } catch { $raw = $null }
   }
@@ -115,64 +131,54 @@ function Get-TaskInfo {
   try {
     $xml = [xml]$raw
     $enabled = $xml.Task.Settings.Enabled
-    $ct = $xml.Task.Triggers.CalendarTrigger
-    $time = '09:00'
-    if ($ct -and $ct.StartBoundary -match 'T(\d{2}:\d{2})') { $time = $matches[1] }
-    return [pscustomobject]@{ Enabled = ($enabled -eq 'true'); Time = $time }
+    return [pscustomobject]@{ Enabled = ($enabled -eq 'true') }
   } catch { return $null }
 }
 
-function Get-NextRunText($time) {
-  try {
-    $target = [datetime]::ParseExact((Get-Date).ToString('yyyy-MM-dd') + ' ' + $time, 'yyyy-MM-dd HH:mm', $null)
-    if ($target -lt (Get-Date)) { $target = $target.AddDays(1) }
-    return $target.ToString('MM-dd HH:mm')
-  } catch { return $time }
-}
-
-function Ensure-Task($time, $jitter) {
+function Ensure-Task($t, $time, $jitter) {
   $trigger = Get-TriggerTime $time $jitter
-  $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$CheckinScript"""
-  $rc = Invoke-Quiet "schtasks /Create /TN $TaskName /TR ""$tr"" /SC DAILY /ST $trigger /F"
-  if ($rc -eq 0) { [void](Invoke-Quiet "schtasks /Change /TN $TaskName /ENABLE") }
+  $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$($t.Script)"""
+  $rc = Invoke-Quiet "schtasks /Create /TN $($t.Task) /TR ""$tr"" /SC DAILY /ST $trigger /F"
+  if ($rc -eq 0) { [void](Invoke-Quiet "schtasks /Change /TN $($t.Task) /ENABLE") }
   return [pscustomobject]@{ Ok = ($rc -eq 0); Trigger = $trigger; Code = $rc }
 }
 
-function Set-TaskEnabled([bool]$enable) {
+function Set-TaskEnabled($t, [bool]$enable) {
   $flag = if ($enable) { '/ENABLE' } else { '/DISABLE' }
-  return (Invoke-Quiet "schtasks /Change /TN $TaskName $flag" -eq 0)
+  return ((Invoke-Quiet "schtasks /Change /TN $($t.Task) $flag") -eq 0)
 }
 
-function Start-CheckinNow {
+function Start-Run($t) {
   Start-Process -FilePath 'powershell.exe' -ArgumentList @(
-    '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',"`"$CheckinScript`"",'-Now'
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$($t.Script)`"", '-Now'
   ) -WindowStyle Hidden
 }
 
-# 管理员模式：仅用于删除「以管理员身份创建」的任务（之后用普通权限重建）
-function Remove-TaskElevated {
-  $cmd = "schtasks /Delete /TN $TaskName /F; schtasks /Delete /TN $RetryTask /F"
+function Remove-TaskElevated($t) {
+  $cmd = "schtasks /Delete /TN $($t.Task) /F; schtasks /Delete /TN $($t.Retry) /F"
   Start-Process -FilePath 'powershell.exe' `
-    -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command',$cmd) `
+    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', $cmd) `
     -Verb RunAs -Wait
 }
 
 # ---------------- 首次安装 ----------------
 if ($AutoInstall) {
-  $cfg = Get-Config
-  if (-not (Test-Path -LiteralPath $ConfigFile)) { Save-Config $cfg.Time $cfg.JitterSeconds }
-  [void](Ensure-Task $cfg.Time $cfg.JitterSeconds)
+  foreach ($t in $Targets) {
+    $cfg = Get-Config $t
+    if (-not (Test-Path -LiteralPath $t.Config)) { Save-Config $t $cfg.Time $cfg.JitterSeconds }
+    [void](Ensure-Task $t $cfg.Time $cfg.JitterSeconds)
+  }
 }
 
 # ---------------- 自检 ----------------
 if ($SelfTest) {
-  $blocks = Get-RunBlocks
-  "run blocks = $($blocks.Count)"
-  Get-DailySummary $blocks | Select-Object -First 5 | Format-Table -AutoSize | Out-String | Write-Host
-  $cfg = Get-Config
-  "config: time=$($cfg.Time) jitter=$($cfg.JitterSeconds) trigger=$(Get-TriggerTime $cfg.Time $cfg.JitterSeconds)"
-  $ti = Get-TaskInfo
-  if ($ti) { "task: enabled=$($ti.Enabled) time=$($ti.Time)" } else { "task: <读取失败>" }
+  foreach ($t in $Targets) {
+    $b = Get-RunBlocks $t.Log $t.Name
+    $cfg = Get-Config $t
+    $ti = Get-TaskInfo $t
+    "{0}: 运行块={1} 配置={2}±{3}s 触发={4} 任务={5}" -f $t.Name, $b.Count, $cfg.Time, $cfg.JitterSeconds,
+      (Get-TriggerTime $cfg.Time $cfg.JitterSeconds), $(if ($ti) { "enabled=$($ti.Enabled)" } else { '<无>' })
+  }
   exit 0
 }
 
@@ -182,8 +188,6 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:reallyExit = $false
-
-# 单实例
 $script:mutex = $null
 try {
   $script:mutex = New-Object System.Threading.Mutex($false, 'Local\WorkBuddyCheckinGUI')
@@ -193,140 +197,146 @@ try {
   }
 } catch { $script:mutex = $null }
 
-$cfg = Get-Config
 $font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'WorkBuddy 每日签到 · 控制台'
-$form.Size = New-Object System.Drawing.Size(840, 660)
+$form.Text = 'WorkBuddy / 豆包 每日签到控制台'
+$form.Size = New-Object System.Drawing.Size(1200, 780)
 $form.StartPosition = 'CenterScreen'
 $form.Font = $font
-$form.BackColor = [System.Drawing.Color]::FromArgb(246,247,249)
+$form.BackColor = [System.Drawing.Color]::FromArgb(246, 247, 249)
 
 $appIconPath = Join-Path $IconDir 'app.ico'
 if (Test-Path -LiteralPath $appIconPath) {
   try { $form.Icon = New-Object System.Drawing.Icon $appIconPath } catch { $form.Icon = [System.Drawing.SystemIcons]::Application }
 } else { $form.Icon = [System.Drawing.SystemIcons]::Application }
 
-# --- 今日状态 ---
-$grpStatus = New-Object System.Windows.Forms.GroupBox
-$grpStatus.Text = ' 今日状态 '
-$grpStatus.SetBounds(12, 10, 800, 96)
-$grpStatus.Anchor = 'Top,Left,Right'
+# ---------- 每个目标一个面板 ----------
+$panels = @{}
+$x = 12
+foreach ($t in $Targets) {
+  $grp = New-Object System.Windows.Forms.GroupBox
+  $grp.Text = " $($t.Name) "
+  $grp.SetBounds($x, 10, 578, 196)
+  $grp.Anchor = 'Top,Left'
 
-$lblBig = New-Object System.Windows.Forms.Label
-$lblBig.SetBounds(16, 24, 320, 34)
-$lblBig.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 18, [System.Drawing.FontStyle]::Bold)
-$lblBig.Text = '—'
+  $lblBig = New-Object System.Windows.Forms.Label
+  $lblBig.SetBounds(14, 24, 300, 34)
+  $lblBig.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 15, [System.Drawing.FontStyle]::Bold)
+  $lblBig.Text = '—'
 
-$lblSub = New-Object System.Windows.Forms.Label
-$lblSub.SetBounds(18, 60, 640, 22)
-$lblSub.ForeColor = [System.Drawing.Color]::FromArgb(90,90,90)
+  $lblSub = New-Object System.Windows.Forms.Label
+  $lblSub.SetBounds(16, 60, 540, 20)
+  $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+  $lblSub.Text = ''
 
-$lblTask = New-Object System.Windows.Forms.Label
-$lblTask.SetBounds(560, 18, 230, 64)
-$lblTask.TextAlign = 'TopRight'
+  $lblTask = New-Object System.Windows.Forms.Label
+  $lblTask.SetBounds(330, 16, 230, 40)
+  $lblTask.TextAlign = 'TopRight'
+  $lblTask.Text = ''
 
-$grpStatus.Controls.AddRange(@($lblBig, $lblSub, $lblTask))
+  $lblTime = New-Object System.Windows.Forms.Label
+  $lblTime.Text = '时间'
+  $lblTime.SetBounds(14, 90, 34, 22)
 
-# --- 设置 ---
-$grpCtrl = New-Object System.Windows.Forms.GroupBox
-$grpCtrl.Text = ' 自动签到设置 '
-$grpCtrl.SetBounds(12, 112, 800, 96)
-$grpCtrl.Anchor = 'Top,Left,Right'
+  $dtp = New-Object System.Windows.Forms.DateTimePicker
+  $dtp.Format = 'Time'; $dtp.ShowUpDown = $true
+  $dtp.SetBounds(50, 86, 84, 26)
 
-$lblTime = New-Object System.Windows.Forms.Label
-$lblTime.Text = '每天运行时间'
-$lblTime.SetBounds(16, 32, 84, 22)
+  $lblJit = New-Object System.Windows.Forms.Label
+  $lblJit.Text = '±'
+  $lblJit.SetBounds(140, 90, 16, 22)
 
-$dtp = New-Object System.Windows.Forms.DateTimePicker
-$dtp.Format = 'Time'; $dtp.ShowUpDown = $true
-$dtp.SetBounds(102, 28, 86, 26)
+  $numJit = New-Object System.Windows.Forms.NumericUpDown
+  $numJit.SetBounds(158, 86, 58, 26)
+  $numJit.Minimum = 0; $numJit.Maximum = 600; $numJit.Value = $t.DefJitter
 
-$lblJit = New-Object System.Windows.Forms.Label
-$lblJit.Text = '随机浮动 ±'
-$lblJit.SetBounds(200, 32, 70, 22)
+  $lblSec = New-Object System.Windows.Forms.Label
+  $lblSec.Text = '秒'
+  $lblSec.SetBounds(220, 90, 20, 22)
 
-$numJit = New-Object System.Windows.Forms.NumericUpDown
-$numJit.SetBounds(272, 28, 60, 26)
-$numJit.Minimum = 0; $numJit.Maximum = 600; $numJit.Value = 30
+  $btnSave = New-Object System.Windows.Forms.Button
+  $btnSave.Text = '保存设置'; $btnSave.SetBounds(248, 85, 82, 28)
 
-$lblSec = New-Object System.Windows.Forms.Label
-$lblSec.Text = '秒'
-$lblSec.SetBounds(336, 32, 24, 22)
+  $btnRun = New-Object System.Windows.Forms.Button
+  $btnRun.Text = '立即执行'; $btnRun.SetBounds(336, 85, 82, 28)
 
-$btnSave = New-Object System.Windows.Forms.Button
-$btnSave.Text = '保存设置'
-$btnSave.SetBounds(372, 27, 86, 28)
+  $btnEnable = New-Object System.Windows.Forms.Button
+  $btnEnable.Text = '开启自动'; $btnEnable.SetBounds(14, 126, 96, 30)
 
-$btnEnable = New-Object System.Windows.Forms.Button
-$btnEnable.Text = '开启自动'
-$btnEnable.SetBounds(466, 27, 82, 28)
+  $btnDisable = New-Object System.Windows.Forms.Button
+  $btnDisable.Text = '关闭自动'; $btnDisable.SetBounds(116, 126, 96, 30)
 
-$btnDisable = New-Object System.Windows.Forms.Button
-$btnDisable.Text = '关闭自动'
-$btnDisable.SetBounds(554, 27, 82, 28)
+  $btnFix = New-Object System.Windows.Forms.Button
+  $btnFix.Text = '修复权限'; $btnFix.SetBounds(218, 126, 96, 30)
 
-$btnRun = New-Object System.Windows.Forms.Button
-$btnRun.Text = '立即执行'
-$btnRun.SetBounds(642, 27, 82, 28)
+  $lblHint = New-Object System.Windows.Forms.Label
+  $lblHint.SetBounds(322, 130, 244, 22)
+  $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 140)
+  $lblHint.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+  $lblHint.Text = '关闭窗口=缩到托盘'
 
-$btnRefresh = New-Object System.Windows.Forms.Button
-$btnRefresh.Text = '刷新'
-$btnRefresh.SetBounds(730, 27, 58, 28)
+  $grp.Controls.AddRange(@($lblBig, $lblSub, $lblTask, $lblTime, $dtp, $lblJit, $numJit, $lblSec, $btnSave, $btnRun, $btnEnable, $btnDisable, $btnFix, $lblHint))
+  $form.Controls.Add($grp)
 
-$lblHint = New-Object System.Windows.Forms.Label
-$lblHint.SetBounds(16, 62, 660, 22)
-$lblHint.ForeColor = [System.Drawing.Color]::FromArgb(120,120,120)
-$lblHint.Text = '说明：随机浮动以设定时间为中心前后偏移；例如 09:00 ±30 秒 → 08:59:30 ~ 09:00:30 之间触发。'
+  $panels[$t.Key] = @{
+    Group = $grp; Big = $lblBig; Sub = $lblSub; Task = $lblTask
+    Dtp = $dtp; Jit = $numJit; Save = $btnSave; Run = $btnRun
+    Enable = $btnEnable; Disable = $btnDisable; Fix = $btnFix
+  }
+  $x += 590
+}
 
-$btnAdmin = New-Object System.Windows.Forms.Button
-$btnAdmin.Text = '修复任务权限'
-$btnAdmin.SetBounds(682, 58, 106, 26)
-
-$grpCtrl.Controls.AddRange(@($lblTime, $dtp, $lblJit, $numJit, $lblSec, $btnSave, $btnEnable, $btnDisable, $btnRun, $btnRefresh, $btnAdmin, $lblHint))
-
-# --- 历史 ---
+# ---------- 历史 ----------
 $lblHist = New-Object System.Windows.Forms.Label
-$lblHist.Text = '历史记录（最近 14 天）'
-$lblHist.SetBounds(14, 214, 300, 20)
+$lblHist.Text = '历史记录（最近 14 天 · 两个来源）'
+$lblHist.SetBounds(14, 214, 400, 20)
+$form.Controls.Add($lblHist)
 
 $lv = New-Object System.Windows.Forms.ListView
 $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.GridLines = $false
-$lv.SetBounds(12, 236, 800, 200)
+$lv.SetBounds(12, 236, 1160, 250)
 $lv.Anchor = 'Top,Left,Right'
-[void]$lv.Columns.Add('日期', 110)
-[void]$lv.Columns.Add('结果', 80)
-[void]$lv.Columns.Add('签到时间', 90)
-[void]$lv.Columns.Add('运行次数', 80)
-[void]$lv.Columns.Add('说明', 420)
+[void]$lv.Columns.Add('来源', 90)
+[void]$lv.Columns.Add('日期', 100)
+[void]$lv.Columns.Add('结果', 70)
+[void]$lv.Columns.Add('签到时间', 80)
+[void]$lv.Columns.Add('运行次数', 70)
+[void]$lv.Columns.Add('说明', 720)
+$form.Controls.Add($lv)
 
-# --- 日志 ---
+# ---------- 日志 ----------
 $lblLog = New-Object System.Windows.Forms.Label
-$lblLog.Text = '日志预览（最近 40 行）'
-$lblLog.SetBounds(14, 444, 300, 20)
+$lblLog.Text = '日志预览'
+$lblLog.SetBounds(14, 494, 60, 20)
+$form.Controls.Add($lblLog)
+
+$cboFilter = New-Object System.Windows.Forms.ComboBox
+$cboFilter.DropDownStyle = 'DropDownList'
+$cboFilter.SetBounds(70, 490, 130, 24)
+[void]$cboFilter.Items.AddRange(@('全部', 'WorkBuddy', '豆包'))
+$cboFilter.SelectedIndex = 0
+$form.Controls.Add($cboFilter)
+
+$lblUpdated = New-Object System.Windows.Forms.Label
+$lblUpdated.SetBounds(220, 494, 620, 20)
+$lblUpdated.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 140)
+$lblUpdated.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$lblUpdated.Text = ''
+$form.Controls.Add($lblUpdated)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = 'Vertical'
-$txtLog.SetBounds(12, 466, 800, 118)
+$txtLog.SetBounds(12, 516, 1160, 200)
 $txtLog.Anchor = 'Top,Left,Right,Bottom'
 $txtLog.Font = New-Object System.Drawing.Font('Consolas', 8.5)
 $txtLog.BackColor = [System.Drawing.Color]::White
+$form.Controls.Add($txtLog)
 
-$lblUpdated = New-Object System.Windows.Forms.Label
-$lblUpdated.SetBounds(14, 588, 700, 18)
-$lblUpdated.ForeColor = [System.Drawing.Color]::FromArgb(140,140,140)
-$lblUpdated.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
-$lblUpdated.Text = ''
-
-$form.Controls.AddRange(@($grpStatus, $grpCtrl, $lblHist, $lv, $lblLog, $txtLog, $lblUpdated))
-
-# --- 托盘 ---
-$trayIconOn  = Join-Path $IconDir 'tray-on.ico'
+# ---------- 托盘 ----------
+$trayIconOn = Join-Path $IconDir 'tray-on.ico'
 $trayIconOff = Join-Path $IconDir 'tray-off.ico'
-
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Text = 'WorkBuddy 每日签到'
+$tray.Text = 'WorkBuddy / 豆包 每日签到'
 $tray.Icon = if (Test-Path -LiteralPath $trayIconOff) {
   try { New-Object System.Drawing.Icon $trayIconOff } catch { [System.Drawing.SystemIcons]::Application }
 } else { [System.Drawing.SystemIcons]::Application }
@@ -335,134 +345,158 @@ $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen = New-Object System.Windows.Forms.ToolStripMenuItem
 $miOpen.Text = '打开控制台'
-$miRun = New-Object System.Windows.Forms.ToolStripMenuItem
-$miRun.Text = '立即签到'
+$miRunW = New-Object System.Windows.Forms.ToolStripMenuItem
+$miRunW.Text = '立即签到 WorkBuddy'
+$miRunD = New-Object System.Windows.Forms.ToolStripMenuItem
+$miRunD.Text = '立即签到 豆包'
 $miSep = New-Object System.Windows.Forms.ToolStripSeparator
 $miExit = New-Object System.Windows.Forms.ToolStripMenuItem
-$miExit.Text = '退出（并关闭自动签到）'
-[void]$menu.Items.AddRange(@($miOpen, $miRun, $miSep, $miExit))
+$miExit.Text = '退出（并关闭全部自动签到）'
+[void]$menu.Items.AddRange(@($miOpen, $miRunW, $miRunD, $miSep, $miExit))
 $tray.ContextMenuStrip = $menu
 
 # ---------------- 刷新 ----------------
 function Refresh-All {
-  $cfg = Get-Config
-  if (-not $dtp.Focused) { try { $dtp.Value = [datetime]::Today.Add([timespan]::Parse($cfg.Time)) } catch { } }
-  if (-not $numJit.Focused) { $numJit.Value = [int]$cfg.JitterSeconds }
-  $lblUpdated.Text = "最后刷新 " + (Get-Date -Format 'HH:mm:ss') + " · 读取 data\checkin.log（每 15 秒自动刷新）"
+  $allRows = @()
+  $anyEnabled = $false
 
-  $taskInfo = Get-TaskInfo
-  if ($taskInfo) {
-    if ($taskInfo.Enabled) {
-      $lblTask.Text = "计划任务：已启用`n每天 $($cfg.Time) ±$($cfg.JitterSeconds)s"
-      $lblTask.ForeColor = [System.Drawing.Color]::FromArgb(0,130,80)
+  foreach ($t in $Targets) {
+    $p = $panels[$t.Key]
+    $cfg = Get-Config $t
+    if (-not $p.Dtp.Focused) { try { $p.Dtp.Value = [datetime]::Today.Add([timespan]::Parse($cfg.Time)) } catch { } }
+    if (-not $p.Jit.Focused) { $p.Jit.Value = [int]$cfg.JitterSeconds }
+
+    $ti = Get-TaskInfo $t
+    if ($ti) {
+      if ($ti.Enabled) {
+        $p.Task.Text = "任务：已启用`n$($cfg.Time) ±$($cfg.JitterSeconds)s"
+        $p.Task.ForeColor = [System.Drawing.Color]::FromArgb(0, 130, 80)
+        $anyEnabled = $true
+      } else {
+        $p.Task.Text = "任务：已停用`n$($cfg.Time)"
+        $p.Task.ForeColor = [System.Drawing.Color]::FromArgb(180, 60, 60)
+      }
+      $p.Enable.Enabled = -not $ti.Enabled
+      $p.Disable.Enabled = $ti.Enabled
     } else {
-      $lblTask.Text = "计划任务：已停用`n时间 $($cfg.Time)（不会自动运行）"
-      $lblTask.ForeColor = [System.Drawing.Color]::FromArgb(180,60,60)
+      $p.Task.Text = '任务：未安装'
+      $p.Task.ForeColor = [System.Drawing.Color]::FromArgb(180, 60, 60)
+      $p.Enable.Enabled = $true; $p.Disable.Enabled = $false
     }
-    $btnEnable.Enabled = -not $taskInfo.Enabled
-    $btnDisable.Enabled = $taskInfo.Enabled
-  } else {
-    $lblTask.Text = '计划任务：未安装'
-    $lblTask.ForeColor = [System.Drawing.Color]::FromArgb(180,60,60)
-    $btnEnable.Enabled = $true; $btnDisable.Enabled = $false
+
+    $blocks = Get-RunBlocks $t.Log $t.Name
+    $rows = Get-DailySummary $blocks
+    $allRows += $rows
+
+    $today = (Get-Date).ToString('yyyy-MM-dd')
+    $row = $rows | Where-Object { $_.Date -eq $today } | Select-Object -First 1
+    if (-not $row) {
+      $p.Big.Text = '⏳ 今日尚未签到'; $p.Big.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+      $p.Sub.Text = '今天还没有运行记录'
+    } elseif ($row.Status -eq '已领取') {
+      $p.Big.Text = '✅ 今日已签到'; $p.Big.ForeColor = [System.Drawing.Color]::FromArgb(0, 140, 90)
+      $p.Sub.Text = "时间 $($row.Time) · $($row.Detail)"
+    } else {
+      $p.Big.Text = '⚠️ 今日签到失败'; $p.Big.ForeColor = [System.Drawing.Color]::FromArgb(190, 90, 0)
+      $p.Sub.Text = "$($row.Time) · $($row.Detail)"
+    }
   }
-  $tray.Text = 'WorkBuddy 每日签到 · ' + $(if ($taskInfo -and $taskInfo.Enabled) { '自动已开启' } else { '自动已关闭' })
+
+  $tray.Text = 'WorkBuddy / 豆包 签到 · ' + $(if ($anyEnabled) { '自动已开启' } else { '自动已关闭' })
   try {
-    $iconPath = if ($taskInfo -and $taskInfo.Enabled) { $trayIconOn } else { $trayIconOff }
+    $iconPath = if ($anyEnabled) { $trayIconOn } else { $trayIconOff }
     if (Test-Path -LiteralPath $iconPath) { $tray.Icon = New-Object System.Drawing.Icon $iconPath }
   } catch { }
 
-  $blocks = Get-RunBlocks
-  $rows = Get-DailySummary $blocks
-  $today = (Get-Date).ToString('yyyy-MM-dd')
-  $t = $rows | Where-Object { $_.Date -eq $today } | Select-Object -First 1
-
-  if (-not $t) {
-    $lblBig.Text = '⏳ 今日尚未签到'; $lblBig.ForeColor = [System.Drawing.Color]::FromArgb(90,90,90)
-    $lblSub.Text = '今天还没有运行记录'
-  } elseif ($t.Status -eq '已领取') {
-    $lblBig.Text = '✅ 今日已签到'; $lblBig.ForeColor = [System.Drawing.Color]::FromArgb(0,140,90)
-    $lblSub.Text = ("签到时间 {0} · {1}" -f $t.Time, $t.Detail)
-  } else {
-    $lblBig.Text = '⚠️ 今日签到失败'; $lblBig.ForeColor = [System.Drawing.Color]::FromArgb(190,90,0)
-    $lblSub.Text = ("{0} · {1}，可点「立即执行」重试" -f $t.Time, $t.Detail)
-  }
-  if ($taskInfo -and -not $taskInfo.Enabled) {
-    $lblSub.Text = $lblSub.Text + '   ⚠ 自动签到已停用，点「开启自动」恢复'
-  }
-
+  # 历史表：按来源+日期排序，各取 14 天
   $lv.BeginUpdate(); $lv.Items.Clear()
-  foreach ($row in ($rows | Select-Object -First 14)) {
-    $it = New-Object System.Windows.Forms.ListViewItem($row.Date)
-    [void]$it.SubItems.Add($row.Status)
-    [void]$it.SubItems.Add($row.Time)
-    [void]$it.SubItems.Add([string]$row.Runs)
-    [void]$it.SubItems.Add($row.Detail)
-    if ($row.Status -eq '已领取') { $it.ForeColor = [System.Drawing.Color]::FromArgb(0,120,80) }
-    elseif ($row.Status -eq '失败') { $it.ForeColor = [System.Drawing.Color]::FromArgb(180,60,60) }
-    [void]$lv.Items.Add($it)
+  foreach ($t in $Targets) {
+    $rows = $allRows | Where-Object { $_.Source -eq $t.Name } | Sort-Object Date -Descending | Select-Object -First 14
+    foreach ($r in $rows) {
+      $it = New-Object System.Windows.Forms.ListViewItem($r.Source)
+      [void]$it.SubItems.Add($r.Date)
+      [void]$it.SubItems.Add($r.Status)
+      [void]$it.SubItems.Add($r.Time)
+      [void]$it.SubItems.Add([string]$r.Runs)
+      [void]$it.SubItems.Add($r.Detail)
+      if ($r.Status -eq '已领取') { $it.ForeColor = [System.Drawing.Color]::FromArgb(0, 120, 80) }
+      elseif ($r.Status -eq '失败') { $it.ForeColor = [System.Drawing.Color]::FromArgb(180, 60, 60) }
+      [void]$lv.Items.Add($it)
+    }
   }
   $lv.EndUpdate()
 
-  if (Test-Path -LiteralPath $LogFile) {
-    $tail = Get-Content -LiteralPath $LogFile -Encoding UTF8 -Tail 40
-    $txtLog.Text = ($tail -join "`r`n")
-    $txtLog.SelectionStart = $txtLog.Text.Length
-    $txtLog.ScrollToCaret()
+  # 日志预览
+  $sel = $cboFilter.SelectedItem
+  $parts = @()
+  foreach ($t in $Targets) {
+    if ($sel -ne '全部' -and $sel -ne $t.Name) { continue }
+    if (Test-Path -LiteralPath $t.Log) {
+      $tail = Get-Content -LiteralPath $t.Log -Encoding UTF8 -Tail 40
+      $parts += ("===== {0} =====" -f $t.Name)
+      $parts += $tail
+    }
   }
+  $txtLog.Text = ($parts -join "`r`n")
+  $txtLog.SelectionStart = $txtLog.Text.Length
+  $txtLog.ScrollToCaret()
+  $lblUpdated.Text = '最后刷新 ' + (Get-Date -Format 'HH:mm:ss') + ' · 每 15 秒自动刷新'
 }
 
-# ---------------- 事件 ----------------
-$btnRefresh.Add_Click({ try { Refresh-All } catch { [void][System.Windows.Forms.MessageBox]::Show("刷新失败：$_", '错误') } })
+# ---------------- 事件绑定 ----------------
+foreach ($t in $Targets) {
+  $p = $panels[$t.Key]
+  $tk = $t.Key
 
-$btnSave.Add_Click({
-  $time = $dtp.Value.ToString('HH:mm')
-  $jit = [int]$numJit.Value
-  Save-Config $time $jit
-  $res = Ensure-Task $time $jit
-  if ($res.Ok) {
-    $tip = if ($jit -gt 0) { "已保存：每天 $time（实际在 ±${jit}s 内随机，任务触发 ${res.Trigger}）" } else { "已保存：每天 $time（任务触发 ${res.Trigger}）" }
-    [void][System.Windows.Forms.MessageBox]::Show($tip, '已保存')
-  } else {
-    [void][System.Windows.Forms.MessageBox]::Show("保存失败（退出码 $($res.Code)）。`n若提示拒绝访问，请点「修复任务权限」后重试。", '错误')
-  }
-  Refresh-All
-})
-
-$btnEnable.Add_Click({
-  if (Set-TaskEnabled $true) { Refresh-All }
-  else { [void][System.Windows.Forms.MessageBox]::Show("开启失败。`n若提示拒绝访问，请点「修复任务权限」后重试。", '错误') }
-})
-$btnDisable.Add_Click({
-  if (Set-TaskEnabled $false) { Refresh-All } else { [void][System.Windows.Forms.MessageBox]::Show('关闭失败。', '错误') }
-})
-$btnRun.Add_Click({
-  Start-CheckinNow
-  [void][System.Windows.Forms.MessageBox]::Show('已触发一次签到（忽略随机延迟），约 5~15 秒后点「刷新」查看结果。', '已执行')
-})
-
-$btnAdmin.Add_Click({
-  $r = [System.Windows.Forms.MessageBox]::Show(
-    "将用管理员权限删除当前计划任务（之后用普通权限重建，以后就能自由开关）。`n`n继续吗？", '修复任务权限',
-    [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-  if ($r -ne 'Yes') { return }
-  try {
-    Remove-TaskElevated
-    Start-Sleep -Milliseconds 800
-    $cfg = Get-Config
-    $res = Ensure-Task $cfg.Time $cfg.JitterSeconds
+  $p.Save.Add_Click({
+    $tt = Get-Target $tk; $pp = $panels[$tk]
+    $time = $pp.Dtp.Value.ToString('HH:mm'); $jit = [int]$pp.Jit.Value
+    Save-Config $tt $time $jit
+    $res = Ensure-Task $tt $time $jit
     if ($res.Ok) {
-      [void][System.Windows.Forms.MessageBox]::Show('已重建计划任务，现在可自由开关。', '完成')
+      [void][System.Windows.Forms.MessageBox]::Show("已保存：$($tt.Name) 每天 $time（触发 $($res.Trigger)）", '已保存')
     } else {
-      [void][System.Windows.Forms.MessageBox]::Show("重建失败（退出码 $($res.Code)）。", '错误')
+      [void][System.Windows.Forms.MessageBox]::Show("保存失败（退出码 $($res.Code)）。若提示拒绝访问，请点「修复权限」。", '错误')
     }
-  } catch {
-    [void][System.Windows.Forms.MessageBox]::Show('提权被取消：' + $_.Exception.Message, '修复任务权限')
-  }
-  Refresh-All
-})
+    Refresh-All
+  }.GetNewClosure())
 
-# 关闭 = 隐藏到托盘
+  $p.Run.Add_Click({ $tt = Get-Target $tk; Start-Run $tt }.GetNewClosure())
+
+  $p.Enable.Add_Click({
+    $tt = Get-Target $tk
+    if (Set-TaskEnabled $tt $true) { Refresh-All } else {
+      [void][System.Windows.Forms.MessageBox]::Show('开启失败。若提示拒绝访问，请点「修复权限」。', '错误')
+    }
+  }.GetNewClosure())
+
+  $p.Disable.Add_Click({
+    $tt = Get-Target $tk
+    if (Set-TaskEnabled $tt $false) { Refresh-All } else {
+      [void][System.Windows.Forms.MessageBox]::Show('关闭失败。', '错误')
+    }
+  }.GetNewClosure())
+
+  $p.Fix.Add_Click({
+    $tt = Get-Target $tk; $pp = $panels[$tk]
+    $r = [System.Windows.Forms.MessageBox]::Show(
+      "将用管理员权限删除 $($tt.Name) 的计划任务，再用普通权限重建。`n继续吗？", '修复权限',
+      [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($r -ne 'Yes') { return }
+    try {
+      Remove-TaskElevated $tt
+      Start-Sleep -Milliseconds 800
+      $cfg = Get-Config $tt
+      $res = Ensure-Task $tt $cfg.Time $cfg.JitterSeconds
+      if ($res.Ok) { [void][System.Windows.Forms.MessageBox]::Show('已重建计划任务。', '完成') }
+      else { [void][System.Windows.Forms.MessageBox]::Show("重建失败（$($res.Code)）。", '错误') }
+    } catch { [void][System.Windows.Forms.MessageBox]::Show('提权被取消：' + $_.Exception.Message, '修复权限') }
+    Refresh-All
+  }.GetNewClosure())
+}
+
+$cboFilter.Add_SelectedIndexChanged({ try { Refresh-All } catch { } })
+
 $form.Add_FormClosing({
   param($s, $e)
   if (-not $script:reallyExit) {
@@ -476,15 +510,17 @@ function Show-Panel {
   $form.Show(); $form.WindowState = 'Normal'; [void]$form.Activate()
   try { Refresh-All } catch { }
 }
-
 $miOpen.Add_Click({ Show-Panel })
-$miRun.Add_Click({ Start-CheckinNow })
+$miRunW.Add_Click({ Start-Run (Get-Target 'workbuddy') })
+$miRunD.Add_Click({ Start-Run (Get-Target 'doubao') })
 $tray.Add_DoubleClick({ Show-Panel })
 
 $miExit.Add_Click({
   $script:reallyExit = $true
-  [void](Set-TaskEnabled $false)
-  [void](Invoke-Quiet "schtasks /Delete /TN $RetryTask /F")
+  foreach ($t in $Targets) {
+    [void](Set-TaskEnabled $t $false)
+    [void](Invoke-Quiet "schtasks /Delete /TN $($t.Retry) /F")
+  }
   $tray.Visible = $false
   $tray.Dispose()
   [System.Windows.Forms.Application]::Exit()
@@ -508,12 +544,11 @@ if ($AutoClose -gt 0) {
 if ($BuildOnly) { "controls=$($form.Controls.Count)"; exit 0 }
 if ($SmokeTest) {
   Refresh-All
-  "bigLabel  = $($lblBig.Text)"
-  "subLabel  = $($lblSub.Text)"
-  Write-Output ("taskLabel = " + ($lblTask.Text -replace "`r?`n", " | "))
-  "histRows  = $($lv.Items.Count)"
-  "logChars  = $($txtLog.Text.Length)"
-  "config    = $(Get-Config | ConvertTo-Json -Compress)"
+  foreach ($t in $Targets) {
+    $p = $panels[$t.Key]
+    "{0}: big={1} | sub={2} | task={3}" -f $t.Name, $p.Big.Text, $p.Sub.Text, ($p.Task.Text -replace "`r?`n", ' / ')
+  }
+  "histRows=$($lv.Items.Count) logChars=$($txtLog.Text.Length)"
   exit 0
 }
 

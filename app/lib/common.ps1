@@ -1,0 +1,354 @@
+﻿<#
+  WorkBuddy/Doubao 签到工具 - 公共库
+  提供：Win32 封装（找窗/置前/点击/滚轮/区域截图）、OCR（WinRT，内存流）、日志、配置、静默命令
+  用法：. "$PSScriptRoot\lib\common.ps1"
+#>
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------- Win32 ----------------
+if (-not ('WB' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Collections.Generic;
+
+public class WB {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, IntPtr e);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+  [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+  [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+  [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr o);
+  [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr dc, int x, int y);
+  [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr d, int dx, int dy, int w, int h, IntPtr s, int sx, int sy, uint rop);
+  [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+
+  public static IntPtr FindByTitle(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      int len = GetWindowTextLength(h);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      if (sb.ToString() != title) return true;
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
+      found = h;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  // 找悬浮球：类名 Chrome_WidgetWin_1 + 近似正方形（40~80px）+ TOPMOST + 靠屏幕右侧
+  public static IntPtr FindFloatBall(int minSize, int maxSize, int rightEdgeTolerance) {
+    IntPtr found = IntPtr.Zero;
+    int screenW = GetSystemMetrics(0);
+    EnumWindows((h, l) => {
+      if (!IsWindowVisible(h)) return true;
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
+      RECT r; GetWindowRect(h, out r);
+      int w = r.Right - r.Left, ht = r.Bottom - r.Top;
+      if (w < minSize || w > maxSize || ht < minSize || ht > maxSize) return true;
+      if (Math.Abs(w - ht) > 4) return true;
+      if (r.Left < screenW - rightEdgeTolerance) return true;
+      int ex = GetWindowLong(h, -20);
+      if ((ex & 0x8) == 0) return true;   // 必须 TOPMOST
+      found = h;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  public static bool ForceForeground(IntPtr h) {
+    if (h == IntPtr.Zero) return false;
+    if (IsIconic(h)) ShowWindow(h, 9);
+    uint pid;
+    IntPtr fg = GetForegroundWindow();
+    uint fgThread = GetWindowThreadProcessId(fg, out pid);
+    uint myThread = GetCurrentThreadId();
+    uint targetThread = GetWindowThreadProcessId(h, out pid);
+    bool a1 = AttachThreadInput(myThread, fgThread, true);
+    bool a2 = AttachThreadInput(myThread, targetThread, true);
+    BringWindowToTop(h);
+    bool ok = SetForegroundWindow(h);
+    if (a2) AttachThreadInput(myThread, targetThread, false);
+    if (a1) AttachThreadInput(myThread, fgThread, false);
+    Thread.Sleep(250);
+    return GetForegroundWindow() == h;
+  }
+
+  public static void Move(int x, int y) { SetCursorPos(x, y); }
+
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    Thread.Sleep(50);
+    mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+    Thread.Sleep(50);
+    mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+  }
+
+  public static void RightClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    Thread.Sleep(80);
+    mouse_event(0x0008, 0, 0, 0, IntPtr.Zero);
+    Thread.Sleep(80);
+    mouse_event(0x0010, 0, 0, 0, IntPtr.Zero);
+  }
+
+  // notches > 0 向上，< 0 向下
+  public static void Wheel(int notches) {
+    mouse_event(0x0800, 0, 0, (uint)(notches * 120), IntPtr.Zero);
+  }
+
+  public static void Esc() {
+    keybd_event(0x1B, 0, 0, IntPtr.Zero);
+    Thread.Sleep(25);
+    keybd_event(0x1B, 0, 2, IntPtr.Zero);
+    Thread.Sleep(120);
+  }
+
+  public static IntPtr GrabRect(int x, int y, int w, int h, out IntPtr screenDc, out IntPtr bmp) {
+    screenDc = GetDC(IntPtr.Zero);
+    IntPtr mem = CreateCompatibleDC(screenDc);
+    bmp = CreateCompatibleBitmap(screenDc, w, h);
+    SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screenDc, x, y, 0x00CC0020);
+    return mem;
+  }
+
+  public static void ReleaseBitmap(IntPtr mem, IntPtr screenDc, IntPtr bmp) {
+    DeleteObject(bmp); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screenDc);
+  }
+
+  public static int R(IntPtr dc, int x, int y) { return (int)(GetPixel(dc, x, y) & 0xFF); }
+  public static int G(IntPtr dc, int x, int y) { return (int)((GetPixel(dc, x, y) >> 8) & 0xFF); }
+  public static int B(IntPtr dc, int x, int y) { return (int)((GetPixel(dc, x, y) >> 16) & 0xFF); }
+}
+'@ -ErrorAction Stop
+}
+
+[void][WB]::SetProcessDPIAware()
+Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+
+# ---------------- 日志 ----------------
+function Write-Log {
+  param([string]$Message, [string]$Level = 'INFO', [string]$LogPath)
+  if (-not $LogPath) { $LogPath = $script:LogFile }
+  $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+  Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+  Write-Host $line
+}
+
+# ---------------- 外部命令 ----------------
+function Invoke-Capture {
+  param([string]$CommandLine)
+  $old = $ErrorActionPreference
+  $ErrorActionPreference = 'SilentlyContinue'
+  try {
+    $out = & cmd.exe /c "$CommandLine 2>&1"
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = (($out | Out-String).Trim()) }
+  } catch {
+    return [pscustomobject]@{ Code = -1; Out = "$_" }
+  } finally { $ErrorActionPreference = $old }
+}
+
+function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
+
+# ---------------- 时间抖动 ----------------
+function Wait-Jitter {
+  param([string]$Time, [int]$JitterSeconds)
+  if ($JitterSeconds -le 0) { return }
+  try {
+    $target = [datetime]::Today.Add([timespan]::Parse($Time))
+    $off = Get-Random -Minimum (-1 * $JitterSeconds) -Maximum ($JitterSeconds + 1)
+    $target = $target.AddSeconds($off)
+    $wait = [int](($target - (Get-Date)).TotalSeconds)
+    if ($wait -gt 0 -and $wait -le 240) {
+      Write-Log ("随机时序：目标 {0}（偏移 {1}s），等待 {2}s" -f $target.ToString('HH:mm:ss'), $off, $wait)
+      Start-Sleep -Seconds $wait
+    } else {
+      Write-Log ("随机时序：目标 {0}，已过时间，直接执行" -f $target.ToString('HH:mm:ss'))
+    }
+  } catch { Write-Log "随机时序计算失败：$_" 'WARN' }
+}
+
+# ---------------- 截图 ----------------
+function Save-DebugShot {
+  param([int]$X, [int]$Y, [int]$W, [int]$H, [string]$Tag, [string]$Dir)
+  try {
+    if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
+    $mem = [WB]::GrabRect($X, $Y, $Width, $Height, [ref]$sd, [ref]$bm)
+    $img = [System.Drawing.Image]::FromHbitmap($bm)
+    $file = Join-Path $Dir ("{0}-{1}.png" -f $Tag, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+    $img.Dispose()
+    [WB]::ReleaseBitmap($mem, $sd, $bm)
+    Write-Log "已保存截图：$file"
+    return $file
+  } catch { Write-Log "截图失败：$_" 'WARN'; return '' }
+}
+
+# ---------------- OCR ----------------
+$script:OcrEngine = $null
+$script:OcrReady = $false
+
+function Initialize-Ocr {
+  if ($script:OcrReady) { return $true }
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+  })[0]
+  $script:AsTaskGeneric = $asTaskGeneric
+  $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.DataWriter, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if (-not $engine) {
+    foreach ($l in [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages) {
+      if ($l.LanguageTag -like 'zh*') { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($l); break }
+    }
+  }
+  if (-not $engine) { Write-Log 'OCR 引擎创建失败' 'ERROR'; return $false }
+  $script:OcrEngine = $engine
+  $script:OcrReady = $true
+  return $true
+}
+
+function Wait-WinRt($op, $type) {
+  $asTask = $script:AsTaskGeneric.MakeGenericMethod($type)
+  $netTask = $asTask.Invoke($null, @($op))
+  $netTask.Wait(-1) | Out-Null
+  return $netTask.Result
+}
+
+# 截取屏幕区域并 OCR，返回行对象：Text / Norm（去空格）/ 屏幕坐标
+function Get-OcrRegion {
+  param([int]$X, [int]$Y, [int]$Width, [int]$Height)
+  if (-not (Initialize-Ocr)) { return @() }
+  if ($Width -lt 20 -or $Height -lt 20) { return @() }
+
+  $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
+  $mem = [WB]::GrabRect($X, $Y, $Width, $Height, [ref]$sd, [ref]$bm)
+  $img = [System.Drawing.Image]::FromHbitmap($bm)
+  $ms = New-Object System.IO.MemoryStream
+  $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+  $img.Dispose()
+  [WB]::ReleaseBitmap($mem, $sd, $bm)
+  $bytes = $ms.ToArray()
+  $ms.Dispose()
+
+  try {
+    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    $writer = New-Object Windows.Storage.Streams.DataWriter($stream)
+    $writer.WriteBytes($bytes)
+    $null = Wait-WinRt ($writer.StoreAsync()) ([uint32])
+    $null = Wait-WinRt ($writer.FlushAsync()) ([bool])
+    $null = $writer.DetachStream()
+    $stream.Seek(0)
+
+    $decoder = Wait-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $sb = Wait-WinRt ($decoder.GetSoftwareBitmapAsync(
+      [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+      [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res = Wait-WinRt ($script:OcrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+
+    $out = @()
+    foreach ($line in $res.Lines) {
+      $xs = New-Object System.Collections.ArrayList
+      $ys = New-Object System.Collections.ArrayList
+      try {
+        foreach ($word in $line.Words) {
+          $r = $word.BoundingRect
+          [void]$xs.Add([double]$r.X)
+          [void]$xs.Add([double]($r.X + $r.Width))
+          [void]$ys.Add([double]$r.Y)
+          [void]$ys.Add([double]($r.Y + $r.Height))
+        }
+      } catch {
+        $script:OcrLineErr = "$($_.Exception.Message)"
+        continue
+      }
+      if ($xs.Count -eq 0) { continue }
+      $x1 = ($xs | Measure-Object -Minimum).Minimum
+      $x2 = ($xs | Measure-Object -Maximum).Maximum
+      $y1 = ($ys | Measure-Object -Minimum).Minimum
+      $y2 = ($ys | Measure-Object -Maximum).Maximum
+      $out += [pscustomobject]@{
+        Text = $line.Text
+        Norm = ($line.Text -replace '\s', '')
+        X1 = [int]($X + $x1); Y1 = [int]($Y + $y1)
+        X2 = [int]($X + $x2); Y2 = [int]($Y + $y2)
+        CX = [int]($X + ($x1 + $x2) / 2); CY = [int]($Y + ($y1 + $y2) / 2)
+      }
+    }
+    return $out
+  } catch {
+    Write-Log "OCR 失败：$($_.Exception.Message) | $($_.InvocationInfo.PositionMessage)" 'WARN'
+    return @()
+  }
+}
+
+# 模糊匹配：按顺序包含所有关键词片段即命中
+function Find-Line {
+  param($Lines, [string[]]$Keywords, $Within = $null)
+  foreach ($ln in $Lines) {
+    if ($Within) {
+      if ($ln.CX -lt $Within.X1 -or $ln.CX -gt $Within.X2 -or $ln.CY -lt $Within.Y1 -or $ln.CY -gt $Within.Y2) { continue }
+    }
+    $ok = $true
+    foreach ($k in $Keywords) { if ($ln.Norm -notlike "*$k*") { $ok = $false; break } }
+    if ($ok) { return $ln }
+  }
+  return $null
+}
+
+# 统计区域内蓝色按钮像素并返回质心（用于区分「立即签到」按钮 / 已签到的对勾）
+function Get-BlueCentroid {
+  param([int]$X, [int]$Y, [int]$Width, [int]$Height, [int]$MinCount = 40)
+  if ($Width -lt 10 -or $Height -lt 10) { return $null }
+  $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
+  $mem = [WB]::GrabRect($X, $Y, $Width, $Height, [ref]$sd, [ref]$bm)
+  $cnt = 0; $sumX = 0; $sumY = 0
+  for ($yy = 0; $yy -lt $Height; $yy += 2) {
+    for ($xx = 0; $xx -lt $Width; $xx += 2) {
+      $b = [WB]::B($mem, $xx, $yy); $g = [WB]::G($mem, $xx, $yy); $r = [WB]::R($mem, $xx, $yy)
+      if ($b -ge 140 -and ($b - $r) -ge 40 -and ($b - $g) -ge 20) { $cnt++; $sumX += $xx; $sumY += $yy }
+    }
+  }
+  [WB]::ReleaseBitmap($mem, $sd, $bm)
+  if ($cnt -lt $MinCount) { return $null }
+  return [pscustomobject]@{ Count = $cnt; CX = [int]($X + $sumX / $cnt); CY = [int]($Y + $sumY / $cnt) }
+}
