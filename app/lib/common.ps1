@@ -268,7 +268,7 @@ function Save-DebugShot {
   try {
     if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
     $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
-    $mem = [WB]::GrabRect($X, $Y, $Width, $Height, [ref]$sd, [ref]$bm)
+    $mem = [WB]::GrabRect($X, $Y, $W, $H, [ref]$sd, [ref]$bm)
     $img = [System.Drawing.Image]::FromHbitmap($bm)
     $file = Join-Path $Dir ("{0}-{1}.png" -f $Tag, (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)

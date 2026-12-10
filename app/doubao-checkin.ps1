@@ -311,16 +311,31 @@ for ($i = 0; $i -lt 6; $i++) {
 # 5) 校验
 $success = $false
 if ($clicked) {
-  for ($i = 0; $i -lt 4; $i++) {
-    Start-Sleep -Milliseconds 600
-    $t = Get-OcrRegion $panel.X1 $panel.Y1 ($panel.X2 - $panel.X1) ($panel.Y2 - $panel.Y1)
-    if (Find-Line $t @('签到成功')) { $success = $true; break }
-    if (Find-Line $t @('已签到')) { $success = $true; break }
-  }
-  if (-not $success) {
-    Start-Sleep -Seconds 2
-    $t = Get-OcrRegion $panel.X1 $panel.Y1 ($panel.X2 - $panel.X1) ($panel.Y2 - $panel.Y1)
-    if (Find-Line $t @('签到成功')) { $success = $true }
+  # 点完后结果常常在列表更下方：边走边看（OCR -> 滚动 -> 再 OCR）
+  for ($i = 0; $i -lt 5; $i++) {
+    Start-Sleep -Milliseconds 700
+    $vt = Get-OcrRegion $panel.X1 $panel.Y1 ($panel.X2 - $panel.X1) ($panel.Y2 - $panel.Y1)
+    if (Find-Line $vt @('签到成功')) { $success = $true; Write-Log 'OCR 命中：签到成功'; break }
+    if (Find-Line $vt @('已签到')) { $success = $true; Write-Log 'OCR 命中：已签到'; break }
+
+    # 再看原签到行右侧是否已没有蓝色按钮（变成灰色对勾）
+    $rowNow = $null
+    foreach ($ln in $vt) {
+      if ($ln.Norm.Length -le 12 -and $ln.Norm -match '^(每日签到|日签到|每日签到领)') { $rowNow = $ln; break }
+    }
+    if ($rowNow) {
+      $bx2 = [int][math]::Max($rowNow.X2 + 12, $panel.X1 + 330)
+      $bw2 = [int][math]::Min(150, [int]($panel.X2 - 30) - $bx2)
+      if ($bw2 -gt 40) {
+        $blue2 = Get-BlueCentroid $bx2 ([int]($rowNow.CY - 18)) $bw2 36 30
+        if (-not $blue2) { $success = $true; Write-Log '签到行按钮已消失（变对勾），判定成功'; break }
+      }
+    }
+
+    Write-Log ("验证第{0}次未命中，向下滚动继续看" -f ($i + 1))
+    [WB]::Move($scrollX, $scrollY)
+    Start-Sleep -Milliseconds 150
+    [WB]::Wheel(-2)
   }
 }
 
