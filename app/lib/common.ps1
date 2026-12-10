@@ -66,6 +66,53 @@ public class WB {
     return found;
   }
 
+  // 找窗口：标题匹配 + 尺寸达标（跳过 0x0 的占位窗口）
+  public static IntPtr FindByTitleSized(string title, int minW, int minH) {
+    IntPtr found = IntPtr.Zero;
+    int bestArea = 0;
+    EnumWindows((h, l) => {
+      int len = GetWindowTextLength(h);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      if (sb.ToString() != title) return true;
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
+      RECT r; GetWindowRect(h, out r);
+      int w = r.Right - r.Left, ht = r.Bottom - r.Top;
+      if (w < minW || ht < minH) return true;
+      int area = w * ht;
+      if (area > bestArea) { bestArea = area; found = h; }   // 取面积最大的
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  // 按标题包含匹配 + 尺寸达标 + 取面积最大（豆包窗口标题会随页面变化）
+  public static IntPtr FindByTitleContains(string sub, int minW, int minH) {
+    IntPtr found = IntPtr.Zero;
+    int bestArea = 0;
+    EnumWindows((h, l) => {
+      int len = GetWindowTextLength(h);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      if (sb.ToString().IndexOf(sub, StringComparison.Ordinal) < 0) return true;
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
+      if (!IsWindowVisible(h)) return true;
+      RECT r; GetWindowRect(h, out r);
+      int w = r.Right - r.Left, ht = r.Bottom - r.Top;
+      if (w < minW || ht < minH) return true;
+      int area = w * ht;
+      if (area > bestArea) { bestArea = area; found = h; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
   // 找悬浮球：类名 Chrome_WidgetWin_1 + 近似正方形（40~80px）+ TOPMOST + 靠屏幕右侧
   public static IntPtr FindFloatBall(int minSize, int maxSize, int rightEdgeTolerance) {
     IntPtr found = IntPtr.Zero;
@@ -88,6 +135,10 @@ public class WB {
     return found;
   }
 
+  public static uint PidOf(IntPtr h) {
+    uint pid; GetWindowThreadProcessId(h, out pid); return pid;
+  }
+
   public static bool ForceForeground(IntPtr h) {
     if (h == IntPtr.Zero) return false;
     if (IsIconic(h)) ShowWindow(h, 9);
@@ -99,11 +150,21 @@ public class WB {
     bool a1 = AttachThreadInput(myThread, fgThread, true);
     bool a2 = AttachThreadInput(myThread, targetThread, true);
     BringWindowToTop(h);
-    bool ok = SetForegroundWindow(h);
+    SetForegroundWindow(h);
     if (a2) AttachThreadInput(myThread, targetThread, false);
     if (a1) AttachThreadInput(myThread, fgThread, false);
-    Thread.Sleep(250);
-    return GetForegroundWindow() == h;
+
+    // 前台判定放宽：目标 hwnd 或同进程的任意窗口（应用可能把焦点给了子窗口/悬浮球）
+    uint myPid = PidOf(h);
+    for (int i = 0; i < 10; i++) {
+      IntPtr fgw = GetForegroundWindow();
+      if (fgw == h) return true;
+      uint fgPid = PidOf(fgw);
+      if (fgPid != 0 && fgPid == myPid) return true;
+      if (i == 3) { BringWindowToTop(h); SetForegroundWindow(h); }
+      Thread.Sleep(120);
+    }
+    return false;
   }
 
   public static void Move(int x, int y) { SetCursorPos(x, y); }

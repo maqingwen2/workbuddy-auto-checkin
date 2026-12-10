@@ -42,8 +42,8 @@ function Get-Config {
 }
 
 function Get-AppWindow {
-  $h = [WB]::FindByTitle('豆包')
-  if ($h -ne [IntPtr]::Zero -and [WB]::IsWindowVisible($h)) { return $h }
+  $h = [WB]::FindByTitleContains('豆包', 600, 400)
+  if ($h -ne [IntPtr]::Zero) { return $h }
   return [IntPtr]::Zero
 }
 
@@ -57,15 +57,19 @@ function Show-MainWindow {
   $cx = [int](($r.Left + $r.Right) / 2); $cy = [int](($r.Top + $r.Bottom) / 2)
   Write-Log ("悬浮球 ({0},{1})，右键唤出菜单" -f $cx, $cy)
 
+  [WB]::Esc()
+  Start-Sleep -Milliseconds 150
   [void][WB]::ForceForeground($ball)
   [WB]::RightClickAt($cx, $cy)
-  Start-Sleep -Milliseconds 700
+  Start-Sleep -Milliseconds 1200
 
   # 菜单在球的左上方，取一块覆盖区域
   $mx = $cx - 240; $my = $cy - 300; $mw = 300; $mh = 340
   $lines = Get-OcrRegion $mx $my $mw $mh
   $hit = Find-Line $lines @('打开', '豆包')
   if (-not $hit) { $hit = Find-Line $lines @('豆包', '窗') }
+  if (-not $hit) { $hit = Find-Line $lines @('打', '包') }
+  if (-not $hit) { $hit = Find-Line $lines @('豆', '窗') }
   if (-not $hit -and $lines.Count -gt 0) {
     $hit = ($lines | Sort-Object CY | Select-Object -First 1)
     Write-Log "菜单首项回退匹配：$($hit.Norm)" 'WARN'
@@ -135,15 +139,36 @@ if ($hwnd -eq [IntPtr]::Zero) {
   if (-not $ok) { $ok = Start-App }
   if (-not $ok) { Write-Log '无法唤出豆包主窗口' 'ERROR'; Register-Retry ($Retry + 1); exit 1 }
   $hwnd = Get-AppWindow
+  if ($hwnd -eq [IntPtr]::Zero) {
+    Start-Sleep -Seconds 2
+    $hwnd = Get-AppWindow
+    if ($hwnd -eq [IntPtr]::Zero) { Write-Log '唤出后仍找不到主窗口' 'ERROR'; Register-Retry ($Retry + 1); exit 1 }
+  }
 }
 
 if (-not [WB]::ForceForeground($hwnd)) {
-  Write-Log '无法置前（锁屏/被阻止）' 'WARN'
-  Register-Retry ($Retry + 1)
-  exit 3
+  # 判定可能误报（应用把焦点给了同进程其它窗口）：继续，靠后续 OCR 验证是否真的可操作
+  Write-Log '置前判定为 false，继续尝试操作（以 OCR 结果为准）' 'WARN'
+  Start-Sleep -Milliseconds 400
 }
 
+# 等窗口尺寸稳定（刚弹出时可能是 0x0）
 $r = New-Object WB+RECT
+$W = 0; $H = 0
+for ($wi = 0; $wi -lt 20; $wi++) {
+  [void][WB]::GetWindowRect($hwnd, [ref]$r)
+  $W = $r.Right - $r.Left; $H = $r.Bottom - $r.Top
+  if ($W -gt 400 -and $H -gt 300) { break }
+  if ($wi -eq 0) { Write-Log ("窗口尺寸为 {0}x{1}，等待渲染…" -f $W, $H) 'WARN' }
+  Start-Sleep -Milliseconds 300
+  $h2 = Get-AppWindow
+  if ($h2 -ne [IntPtr]::Zero) { $hwnd = $h2 }
+}
+if ($W -le 400 -or $H -le 300) {
+  Write-Log ("窗口尺寸异常 {0}x{1}，本轮放弃" -f $W, $H) 'ERROR'
+  Register-Retry ($Retry + 1)
+  exit 4
+}
 [void][WB]::GetWindowRect($hwnd, [ref]$r)
 $W = $r.Right - $r.Left; $H = $r.Bottom - $r.Top
 Write-Log ("窗口 {0},{1} 尺寸 {2}x{3}" -f $r.Left, $r.Top, $W, $H)
@@ -165,7 +190,7 @@ for ($try = 1; $try -le 2; $try++) {
   Start-Sleep -Milliseconds 800
   Write-Log ("点击账号区 ({0},{1})，第 {2} 次" -f $accX, $accY, $try)
 
-  for ($mi = 0; $mi -lt 2; $mi++) {
+  for ($mi = 0; $mi -lt 3; $mi++) {
     $lines = Get-OcrRegion $menuRegion.X1 $menuRegion.Y1 ($menuRegion.X2 - $menuRegion.X1) ($menuRegion.Y2 - $menuRegion.Y1)
     $hit = Find-Line $lines @('免', '豆包', '工')
     if (-not $hit) { $hit = Find-Line $lines @('豆包', '工') }
@@ -179,7 +204,7 @@ if ($hit) {
   Write-Log ("找到「{0}」({1},{2})" -f $hit.Norm, $hit.CX, $hit.CY)
   $clickX = $hit.CX; $clickY = $hit.CY
 } else {
-  $clickX = $r.Left + 101; $clickY = $r.Top + 579
+  $clickX = $r.Left + 101; $clickY = $accY - 187
   Write-Log "未识别到菜单项，回退固定坐标 ($clickX,$clickY)" 'WARN'
 }
 
@@ -196,6 +221,37 @@ for ($i = 0; $i -lt 15; $i++) {
   Start-Sleep -Milliseconds 1000
 }
 Write-Log ("面板就绪：{0}" -f $panelReady)
+if (-not $panelReady) {
+  Write-Log '右侧未出现豆包工作面板（可能菜单没点中或页面未加载），本轮按失败处理' 'WARN'
+}
+
+# 3.5) 面板没就绪 -> 重走一次菜单流程
+if (-not $panelReady) {
+  Write-Log '右侧未出现工作面板，重试菜单流程一次' 'WARN'
+  Start-Sleep -Seconds 1
+  $hit2 = $null
+  for ($try2 = 1; $try2 -le 2; $try2++) {
+    [WB]::ClickAt($accX, $accY)
+    Start-Sleep -Milliseconds 900
+    $lines2 = Get-OcrRegion $menuRegion.X1 $menuRegion.Y1 ($menuRegion.X2 - $menuRegion.X1) ($menuRegion.Y2 - $menuRegion.Y1)
+    $hit2 = Find-Line $lines2 @('免', '豆包', '工')
+    if (-not $hit2) { $hit2 = Find-Line $lines2 @('豆包', '工') }
+    if ($hit2) { break }
+  }
+  if ($hit2) {
+    [WB]::ClickAt($hit2.CX, $hit2.CY)
+    Write-Log ("重试：点击「{0}」({1},{2})" -f $hit2.Norm, $hit2.CX, $hit2.CY)
+  } else {
+    [WB]::ClickAt(($r.Left + 101), ($accY - 187))
+    Write-Log '重试：菜单仍未识别，使用兜底坐标' 'WARN'
+  }
+  for ($pi = 0; $pi -lt 12; $pi++) {
+    Start-Sleep -Milliseconds 1000
+    $pl2 = Get-OcrRegion $panel.X1 $panel.Y1 ($panel.X2 - $panel.X1) ($panel.Y2 - $panel.Y1)
+    if ((Find-Line $pl2 @('签到')) -or (Find-Line $pl2 @('额度'))) { $panelReady = $true; break }
+  }
+  Write-Log ("重试后面板就绪：{0}" -f $panelReady)
+}
 
 # 4) 滚动 + OCR 找「立即签到」
 $clicked = $false; $already = $false
@@ -207,9 +263,11 @@ for ($i = 0; $i -lt 6; $i++) {
   Start-Sleep -Milliseconds 150
   $pl = Get-OcrRegion $panel.X1 $panel.Y1 ($panel.X2 - $panel.X1) ($panel.Y2 - $panel.Y1)
 
-  $row = Find-Line $pl @('每日', '签到')
-  if (-not $row) { $row = Find-Line $pl @('日签到') }
-  if (-not $row) { $row = Find-Line $pl @('签到', '额度') }
+  # 严格匹配签到卡片行：短文本且以「每日签到」开头（避免把聊天正文误判成签到行）
+  $row = $null
+  foreach ($ln in $pl) {
+    if ($ln.Norm.Length -le 12 -and $ln.Norm -match '^(每日签到|日签到|每日签到领)') { $row = $ln; break }
+  }
 
   $signedText = Find-Line $pl @('已签到')
 
