@@ -273,12 +273,12 @@ for ($i = 0; $i -lt 6; $i++) {
 
   if ($row) {
     # 行右侧的按钮区：有蓝色填充 = 「立即签到」；无蓝色 = 已签到（对勾）
-    $bx = [int][math]::Max($row.X2 + 12, $panel.X1 + 330)
-    # 限制在网页可视区内（排除窗口右边缘的蓝色滚动条/边框）
-    $bxMax = [int]($panel.X2 - 30)
-    $bw = [int][math]::Min(150, $bxMax - $bx)
+    # 只找「行文字右侧 150px 之后」的区域：避开「+200 额度」蓝色描边徽标，只认实心蓝色按钮
+    $bx = [int][math]::Max($row.X2 + 40, $row.CX + 150)
+    $bxMax = [int]($panel.X2 - 25)
+    $bw = [int]($bxMax - $bx)
     $by = [int]($row.CY - 18)
-    $blue = if ($bw -gt 40) { Get-BlueCentroid $bx $by $bw 36 30 } else { $null }
+    $blue = if ($bw -gt 50) { Get-BlueCentroid $bx $by $bw 36 300 } else { $null }
 
     Write-Log ("第{0}屏：行「{1}」({2},{3}) 按钮区({4},{5},{6}) 蓝色={7} 已签到文字={8}" -f `
       ($i+1), $row.Norm, $row.CX, $row.CY, $bx, $by, $bw,
@@ -324,11 +324,11 @@ if ($clicked) {
       if ($ln.Norm.Length -le 12 -and $ln.Norm -match '^(每日签到|日签到|每日签到领)') { $rowNow = $ln; break }
     }
     if ($rowNow) {
-      $bx2 = [int][math]::Max($rowNow.X2 + 12, $panel.X1 + 330)
-      $bw2 = [int][math]::Min(150, [int]($panel.X2 - 30) - $bx2)
-      if ($bw2 -gt 40) {
-        $blue2 = Get-BlueCentroid $bx2 ([int]($rowNow.CY - 18)) $bw2 36 30
-        if (-not $blue2) { $success = $true; Write-Log '签到行按钮已消失（变对勾），判定成功'; break }
+      $bx2 = [int][math]::Max($rowNow.X2 + 40, $rowNow.CX + 150)
+      $bw2 = [int]([int]($panel.X2 - 25) - $bx2)
+      if ($bw2 -gt 50) {
+        $blue2 = Get-BlueCentroid $bx2 ([int]($rowNow.CY - 18)) $bw2 36 300
+        if (-not $blue2) { $success = $true; Write-Log '签到行右侧实心按钮已消失（变成对勾），判定成功'; break }
       }
     }
 
