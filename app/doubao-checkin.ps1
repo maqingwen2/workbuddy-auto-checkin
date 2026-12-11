@@ -273,24 +273,35 @@ for ($i = 0; $i -lt 6; $i++) {
 
   if ($row) {
     # 行右侧的按钮区：有蓝色填充 = 「立即签到」；无蓝色 = 已签到（对勾）
-    # 只找「行文字右侧 150px 之后」的区域：避开「+200 额度」蓝色描边徽标，只认实心蓝色按钮
+    # 1) 优先用 OCR 文字定位按钮：与签到行同一水平带、位于右侧、短文本且含「签到」
+    $btnLine = $null
+    foreach ($ln in $pl) {
+      if ($ln.Norm.Length -gt 8) { continue }
+      if ($ln.Norm -notmatch '签到') { continue }
+      if ($ln.Norm -match '^(每日签到|日签到)') { continue }
+      if ([math]::Abs($ln.CY - $row.CY) -le 16 -and $ln.CX -gt ($row.CX + 100)) { $btnLine = $ln; break }
+    }
+
+    # 2) 文字没读到时的兜底：右侧实心蓝色按钮
     $bx = [int][math]::Max($row.X2 + 40, $row.CX + 150)
     $bxMax = [int]($panel.X2 - 25)
     $bw = [int]($bxMax - $bx)
     $by = [int]($row.CY - 18)
-    $blue = if ($bw -gt 50) { Get-BlueCentroid $bx $by $bw 36 300 } else { $null }
+    $blue = $null
+    if (-not $btnLine -and $bw -gt 50) { $blue = Get-BlueCentroid $bx $by $bw 36 300 }
 
     Write-Log ("第{0}屏：行「{1}」({2},{3}) 按钮区({4},{5},{6}) 蓝色={7} 已签到文字={8}" -f `
       ($i+1), $row.Norm, $row.CX, $row.CY, $bx, $by, $bw,
       $(if ($blue) { "$($blue.Count)px@($($blue.CX),$($blue.CY))" } else { '无' }),
       [bool]$signedText)
 
-    if ($blue) {
-      $btnX = $blue.CX; $btnY = $blue.CY
-      if ($DryRun) { Write-Log 'DryRun：检测到蓝色签到按钮，跳过点击' }
+    if ($btnLine -or $blue) {
+      if ($btnLine) { $btnX = $btnLine.CX; $btnY = $btnLine.CY; $src2 = "文字「$($btnLine.Norm)」" }
+      else { $btnX = $blue.CX; $btnY = $blue.CY; $src2 = '蓝色按钮' }
+      if ($DryRun) { Write-Log ("DryRun：检测到签到按钮（{0}），跳过点击" -f $src2) }
       else {
         [WB]::ClickAt($btnX, $btnY)
-        Write-Log ("点击签到按钮 ({0},{1})" -f $btnX, $btnY)
+        Write-Log ("点击签到按钮 ({0},{1}) 依据：{2}" -f $btnX, $btnY, $src2)
         $clicked = $true
       }
       break
@@ -324,11 +335,21 @@ if ($clicked) {
       if ($ln.Norm.Length -le 12 -and $ln.Norm -match '^(每日签到|日签到|每日签到领)') { $rowNow = $ln; break }
     }
     if ($rowNow) {
-      $bx2 = [int][math]::Max($rowNow.X2 + 40, $rowNow.CX + 150)
-      $bw2 = [int]([int]($panel.X2 - 25) - $bx2)
-      if ($bw2 -gt 50) {
-        $blue2 = Get-BlueCentroid $bx2 ([int]($rowNow.CY - 18)) $bw2 36 300
-        if (-not $blue2) { $success = $true; Write-Log '签到行右侧实心按钮已消失（变成对勾），判定成功'; break }
+      # 行右侧是否还存在「签到」按钮文字
+      $btnNow = $null
+      foreach ($ln in $vt) {
+        if ($ln.Norm.Length -gt 8) { continue }
+        if ($ln.Norm -notmatch '签到') { continue }
+        if ($ln.Norm -match '^(每日签到|日签到)') { continue }
+        if ([math]::Abs($ln.CY - $rowNow.CY) -le 16 -and $ln.CX -gt ($rowNow.CX + 100)) { $btnNow = $ln; break }
+      }
+      if ($btnNow) {
+        Write-Log ("行右侧仍有按钮「{0}」，未成功" -f $btnNow.Norm) 'WARN'
+      } else {
+        $bx2 = [int][math]::Max($rowNow.X2 + 40, $rowNow.CX + 150)
+        $bw2 = [int]([int]($panel.X2 - 25) - $bx2)
+        $blue2 = if ($bw2 -gt 50) { Get-BlueCentroid $bx2 ([int]($rowNow.CY - 18)) $bw2 36 300 } else { $null }
+        if (-not $blue2) { $success = $true; Write-Log '签到行右侧已无按钮（变成对勾），判定成功'; break }
       }
     }
 
