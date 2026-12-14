@@ -56,6 +56,7 @@ public class WB {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
@@ -91,6 +92,30 @@ public class WB {
       if (cb.ToString() != "Chrome_WidgetWin_1") return true;
       found = h;
       return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  // 可见主窗口：标题包含 sub + Chromium 窗口 + 可见 + 尺寸达标，取面积最大
+  public static IntPtr FindMainWindow(string sub, int minW, int minH) {
+    IntPtr found = IntPtr.Zero;
+    int bestArea = 0;
+    EnumWindows((h, l) => {
+      int len = GetWindowTextLength(h);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      if (sb.ToString().IndexOf(sub, StringComparison.Ordinal) < 0) return true;
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
+      if (!IsWindowVisible(h)) return true;
+      RECT r; GetWindowRect(h, out r);
+      int w = r.Right - r.Left, ht = r.Bottom - r.Top;
+      if (w < minW || ht < minH) return true;
+      int area = w * ht;
+      if (area > bestArea) { bestArea = area; found = h; }
+      return true;
     }, IntPtr.Zero);
     return found;
   }
@@ -168,7 +193,7 @@ function Invoke-Capture {
 
 function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
 
-function Get-AppWindow { [WB]::FindWindow('WorkBuddy') }
+function Get-AppWindow { [WB]::FindMainWindow('WorkBuddy', 600, 400) }
 
 # 动态定位 WorkBuddy 可执行文件：常见安装目录 -> 运行中进程 -> 开始菜单快捷方式 -> App Paths
 function Get-WbExe {
@@ -208,16 +233,102 @@ function Get-WbExe {
   return $null
 }
 
+# 点击托盘图标唤醒（含溢出区）
+function Invoke-TrayIcon {
+  param([string]$NamePattern)
+  try {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+  } catch { Write-Log "UIAutomation 不可用：$($_.Exception.Message)" 'WARN'; return $false }
+
+  $AE = [System.Windows.Automation.AutomationElement]
+  $TS = [System.Windows.Automation.TreeScope]
+  $root = $AE::RootElement
+
+  function Find-Btn($parent, [string]$pattern) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    foreach ($b in $parent.FindAll($TS::Descendants, $cond)) {
+      try { if ($b.Current.Name -like "*$pattern*") { return $b } } catch { }
+    }
+    return $null
+  }
+  function Do-Click($el) {
+    try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return $true } catch { }
+    try {
+      $r = $el.Current.BoundingRectangle
+      if ($r.Width -gt 0) { [WB]::ClickAt([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); return $true }
+    } catch { }
+    return $false
+  }
+
+  $taskbar = $root.FindFirst($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Shell_TrayWnd')))
+  if (-not $taskbar) { Write-Log '找不到任务栏' 'WARN'; return $false }
+
+  $btn = Find-Btn $taskbar $NamePattern
+  if ($btn) {
+    Write-Log ("托盘可见区图标：{0}" -f $btn.Current.Name)
+    return (Do-Click $btn)
+  }
+
+  $overflow = $null
+  $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+  foreach ($b in $taskbar.FindAll($TS::Descendants, $cond)) {
+    try { if ($b.Current.Name -match '隐藏|hidden|溢出|overflow') { $overflow = $b; break } } catch { }
+  }
+  if (-not $overflow) { Write-Log '没找到展开按钮（∧）' 'WARN'; return $false }
+
+  Write-Log ("展开通知区域：{0}" -f $overflow.Current.Name)
+  [void](Do-Click $overflow)
+  Start-Sleep -Milliseconds 900
+
+  foreach ($child in $root.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+    try {
+      if ($child.Current.ClassName -match 'Overflow|NotifyIcon|XamlIsland') {
+        $b2 = Find-Btn $child $NamePattern
+        if ($b2) {
+          Write-Log ("溢出区图标：{0}" -f $b2.Current.Name)
+          $ok = Do-Click $b2
+          Start-Sleep -Milliseconds 400
+          return $ok
+        }
+      }
+    } catch { }
+  }
+  Write-Log ("溢出区没找到含「{0}」的图标" -f $NamePattern) 'WARN'
+  [WB]::Esc()
+  return $false
+}
+
 function Start-App {
   $exe = Get-WbExe
   if (-not $exe) { Write-Log '找不到 WorkBuddy 可执行文件' 'ERROR'; return $false }
-  Write-Log ("WorkBuddy 未运行，正在启动：{0}" -f $exe)
-  Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe)
-  for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Seconds 2
-    if (Get-AppWindow) { Write-Log ("窗口已出现（约 {0} 秒）" -f (($i+1)*2)); return $true }
+
+  $hidden = [WB]::FindWindow('WorkBuddy')
+  if ($hidden -ne [IntPtr]::Zero) {
+    Write-Log '检测到 WorkBuddy 窗口存在但不可见（关闭到了托盘），先尝试直接显示'
+    [void][WB]::ShowWindow($hidden, 9)
+    Start-Sleep -Milliseconds 600
+    if (Get-AppWindow) { Write-Log '显示成功'; return $true }
+    Write-Log '直接显示无效（应用自己管理可见性），尝试启动 exe 唤醒' 'WARN'
   }
-  Write-Log "启动后 60 秒仍未检测到窗口" 'ERROR'
+
+  Write-Log ("正在启动：{0}" -f $exe)
+  try { Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) }
+  catch { Write-Log ("启动失败：{0}" -f $_.Exception.Message) 'WARN' }
+  for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Seconds 1
+    if (Get-AppWindow) { Write-Log ("exe 唤醒成功（约 {0}s）" -f ($i + 1)); return $true }
+  }
+
+  Write-Log 'exe 唤醒后仍不可见，改点托盘图标' 'WARN'
+  if (Invoke-TrayIcon 'WorkBuddy') {
+    for ($i = 0; $i -lt 10; $i++) {
+      Start-Sleep -Seconds 1
+      if (Get-AppWindow) { Write-Log ("托盘唤出成功（约 {0}s）" -f ($i + 1)); return $true }
+    }
+  }
+
+  Write-Log '三种方式都没能唤出 WorkBuddy 窗口' 'ERROR'
   return $false
 }
 
@@ -451,7 +562,7 @@ if (-not $Now -and -not $DryRun -and $Retry -eq 0 -and $cfg.JitterSeconds -gt 0)
 $prevFg = [WB]::GetForegroundWindow()
 
 $hwnd = Get-AppWindow
-if (-not $hwnd) {
+if ($hwnd -eq [IntPtr]::Zero) {
   if ($DryRun) { Write-Log "WorkBuddy 未运行（DryRun 不启动）" 'WARN'; exit 2 }
   if (-not (Start-App)) { exit 1 }
   $hwnd = Get-AppWindow

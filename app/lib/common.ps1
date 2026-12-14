@@ -485,3 +485,93 @@ function Resolve-ExePath {
 
   return $null
 }
+# ---------------- 托盘图标唤醒 ----------------
+# 在通知区域（含溢出区）找到名字匹配的图标并点击，用于唤醒"关闭即隐藏"的应用
+function Invoke-TrayIcon {
+  param([Parameter(Mandatory = $true)][string]$NamePattern)
+
+  try {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+  } catch { Write-Log "UIAutomation 不可用：$($_.Exception.Message)" 'WARN'; return $false }
+
+  $AE = [System.Windows.Automation.AutomationElement]
+  $TS = [System.Windows.Automation.TreeScope]
+  $root = $AE::RootElement
+
+  function Find-ButtonByName($parent, [string]$pattern) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+      $AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $btns = $parent.FindAll($TS::Descendants, $cond)
+    foreach ($b in $btns) {
+      try { if ($b.Current.Name -like "*$pattern*") { return $b } } catch { }
+    }
+    return $null
+  }
+
+  function Click-Element($el) {
+    try {
+      $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+      $pat.Invoke()
+      return $true
+    } catch { }
+    try {
+      $r = $el.Current.BoundingRectangle
+      if ($r.Width -gt 0 -and $r.Height -gt 0) {
+        [WB]::ClickAt([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+        return $true
+      }
+    } catch { }
+    return $false
+  }
+
+  $taskbar = $root.FindFirst($TS::Children, (New-Object System.Windows.Automation.PropertyCondition(
+    $AE::ClassNameProperty, 'Shell_TrayWnd')))
+  if (-not $taskbar) { Write-Log '找不到任务栏' 'WARN'; return $false }
+
+  # 1) 可见区直接找
+  $btn = Find-ButtonByName $taskbar $NamePattern
+  if ($btn) {
+    Write-Log ("托盘可见区找到图标：{0}" -f $btn.Current.Name)
+    return (Click-Element $btn)
+  }
+
+  # 2) 展开溢出区（按钮名称随语言不同）
+  $overflow = $null
+  $btns = $taskbar.FindAll($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition(
+    $AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+  foreach ($b in $btns) {
+    try {
+      $n = $b.Current.Name
+      if ($n -match '隐藏|hidden|溢出|overflow') { $overflow = $b; break }
+    } catch { }
+  }
+  if (-not $overflow) { Write-Log '没找到溢出区按钮（∧）' 'WARN'; return $false }
+
+  Write-Log ("展开通知区域：{0}" -f $overflow.Current.Name)
+  [void](Click-Element $overflow)
+  Start-Sleep -Milliseconds 900
+
+  # 3) 在溢出窗口里找（Win10: NotifyIconOverflowWindow；Win11: XAML 岛窗口）
+  $cands = @()
+  foreach ($child in $root.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+    try {
+      $cls = $child.Current.ClassName
+      if ($cls -match 'Overflow|NotifyIcon|XamlIsland') { $cands += $child }
+    } catch { }
+  }
+  foreach ($c in $cands) {
+    $b2 = Find-ButtonByName $c $NamePattern
+    if ($b2) {
+      Write-Log ("溢出区找到图标：{0}" -f $b2.Current.Name)
+      $ok = Click-Element $b2
+      Start-Sleep -Milliseconds 400
+      [WB]::Esc()
+      return $ok
+    }
+  }
+
+  Write-Log ("溢出区里也没找到名字含「{0}」的图标" -f $NamePattern) 'WARN'
+  [WB]::Esc()
+  return $false
+}
