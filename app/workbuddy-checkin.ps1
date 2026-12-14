@@ -18,7 +18,7 @@ $RootDir    = Split-Path -Parent $ScriptDir                     # 安装根目�
 $DataDir    = Join-Path $RootDir 'data'
 $LogFile    = Join-Path $DataDir 'checkin.log'
 $ConfigFile = Join-Path $ScriptDir 'config.json'
-$ExePath    = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\WorkBuddy.exe'
+$script:ExePath = $null   # 运行时动态定位，不写死
 $RetryTask  = 'WorkBuddyRetry'
 $MaxRetry   = 3
 if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
@@ -170,10 +170,49 @@ function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $Com
 
 function Get-AppWindow { [WB]::FindWindow('WorkBuddy') }
 
+# 动态定位 WorkBuddy 可执行文件：常见安装目录 -> 运行中进程 -> 开始菜单快捷方式 -> App Paths
+function Get-WbExe {
+  if ($script:ExePath) { return $script:ExePath }
+
+  $cands = @(
+    (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\WorkBuddy.exe'),
+    (Join-Path $env:LOCALAPPDATA 'WorkBuddy\WorkBuddy.exe'),
+    (Join-Path $env:ProgramFiles 'WorkBuddy\WorkBuddy.exe')
+  )
+  foreach ($c in $cands) {
+    try { if ($c -and (Test-Path -LiteralPath $c -ErrorAction Stop)) { $script:ExePath = $c; return $c } } catch { }
+  }
+
+  try {
+    $proc = Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1
+    if ($proc) { $script:ExePath = $proc.Path; Write-Log ("定位到 WorkBuddy：{0}（运行中进程）" -f $proc.Path); return $script:ExePath }
+  } catch { }
+
+  foreach ($root in @((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+                      (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))) {
+    try { if (-not (Test-Path -LiteralPath $root)) { continue } } catch { continue }
+    foreach ($lnk in (Get-ChildItem -LiteralPath $root -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -like '*WorkBuddy*' })) {
+      try {
+        $sh = New-Object -ComObject WScript.Shell
+        $tgt = $sh.CreateShortcut($lnk.FullName).TargetPath
+        if ($tgt -and (Test-Path -LiteralPath $tgt -ErrorAction SilentlyContinue)) {
+          $script:ExePath = $tgt
+          Write-Log ("定位到 WorkBuddy：{0}（快捷方式）" -f $tgt)
+          return $script:ExePath
+        }
+      } catch { }
+    }
+  }
+
+  Write-Log '未能定位 WorkBuddy 可执行文件' 'WARN'
+  return $null
+}
+
 function Start-App {
-  if (-not (Test-Path -LiteralPath $ExePath)) { Write-Log "找不到可执行文件：$ExePath" 'ERROR'; return $false }
-  Write-Log "WorkBuddy 未运行，正在启动…"
-  Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath)
+  $exe = Get-WbExe
+  if (-not $exe) { Write-Log '找不到 WorkBuddy 可执行文件' 'ERROR'; return $false }
+  Write-Log ("WorkBuddy 未运行，正在启动：{0}" -f $exe)
+  Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe)
   for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Seconds 2
     if (Get-AppWindow) { Write-Log ("窗口已出现（约 {0} 秒）" -f (($i+1)*2)); return $true }

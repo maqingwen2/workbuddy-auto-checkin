@@ -17,7 +17,7 @@ $DataDir    = Join-Path $RootDir 'data'
 $DebugDir   = Join-Path $DataDir 'debug'
 $LogFile    = Join-Path $DataDir 'doubao.log'
 $ConfigFile = Join-Path $ScriptDir 'doubao.json'
-$ExePath    = 'D:\Doubao\Doubao.exe'
+$script:ExePath = $null   # 运行时动态定位，不再写死
 $TaskName   = 'DoubaoDailyCheckin'
 $RetryTask  = 'DoubaoRetry'
 $MaxRetry   = 3
@@ -92,10 +92,38 @@ function Show-MainWindow {
   return $false
 }
 
+# 动态定位豆包可执行文件（配置里可显式指定 ExePath 覆盖）
+function Get-ExePath {
+  if ($script:ExePath) { return $script:ExePath }
+
+  $cfg = Get-Config
+  $cfgExe = $null
+  if ($cfg.PSObject.Properties.Name -contains 'ExePath') { $cfgExe = $cfg.ExePath }
+  if ($cfgExe -and (Test-PathSafe $cfgExe)) {
+    $script:ExePath = $cfgExe
+    Write-Log ("使用配置中的 ExePath：{0}" -f $script:ExePath)
+    return $script:ExePath
+  }
+
+  $r = Resolve-ExePath -ProcessName 'Doubao' -NameHints @('豆包', 'Doubao') -ExeNames @('Doubao.exe') -CommonDirs @(
+    (Join-Path $env:LOCALAPPDATA 'Doubao\Application'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Doubao'),
+    (Join-Path $env:ProgramFiles 'Doubao')
+  )
+  if ($r) {
+    $script:ExePath = $r.Path
+    Write-Log ("定位到豆包：{0}（来源 {1}）" -f $r.Path, $r.Source)
+    return $script:ExePath
+  }
+  Write-Log '未能定位豆包可执行文件，将只走悬浮球兜底' 'WARN'
+  return $null
+}
+
 function Start-App {
-  if (-not (Test-Path -LiteralPath $ExePath)) { Write-Log "找不到 Exe：$ExePath" 'ERROR'; return $false }
+  $exe = Get-ExePath
+  if (-not $exe) { Write-Log '没有可用的 exe 路径，跳过启动' 'WARN'; return $false }
   Write-Log '豆包主窗口不可见，尝试启动 exe 唤醒（单实例激活）…'
-  try { Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath) }
+  try { Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) }
   catch { Write-Log "启动 exe 失败：$($_.Exception.Message)" 'WARN'; return $false }
 
   for ($i = 0; $i -lt 15; $i++) {

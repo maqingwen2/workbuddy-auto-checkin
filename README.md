@@ -155,6 +155,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File app\doubao-checkin.ps1 -DryR
 | `Time` | 期望签到时间 `HH:mm` |
 | `JitterSeconds` | 随机浮动秒数；实际在 `Time ± 该值` 内触发，`0` 表示不随机 |
 
+`app/doubao.json` 还支持一个**可选**字段，用于覆盖自动定位结果：
+
+```json
+{ "Time": "09:30", "JitterSeconds": 60, "ExePath": "D:\\Doubao\\Doubao.exe" }
+```
+
+### 应用路径是自动定位的
+
+两个脚本都**不写死安装路径**，按以下顺序查找：
+
+| 顺序 | WorkBuddy | 豆包 |
+|---|---|---|
+| 1 | `%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe` 等常见目录 | 运行中的 `Doubao.exe` 进程路径 |
+| 2 | 运行中的进程路径 | 开始菜单快捷方式（当前用户 / 所有用户） |
+| 3 | 开始菜单快捷方式 | `App Paths` 注册表 |
+| 4 | `App Paths` 注册表 | 常见安装目录（`%LOCALAPPDATA%\Doubao\Application` 等） |
+
+定位成功会在日志里打印 `定位到豆包：<路径>（来源 ...）`。若都找不到，可在 `doubao.json` 里用 `ExePath` 显式指定；豆包找不到 exe 时会自动退回悬浮球入口，不影响签到。
+
 计划任务的实际触发时刻 = `Time - 1 分钟`（为"提前最多 N 秒"留空间）。
 
 ---

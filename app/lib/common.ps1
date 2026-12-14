@@ -413,3 +413,75 @@ function Get-BlueCentroid {
   if ($cnt -lt $MinCount) { return $null }
   return [pscustomobject]@{ Count = $cnt; CX = [int]($X + $sumX / $cnt); CY = [int]($Y + $sumY / $cnt) }
 }
+# ---------------- 应用定位（不写死路径） ----------------
+# Test-Path 在权限受限目录会抛异常，这里统一包一层
+function Test-PathSafe {
+  param([string]$Path)
+  if (-not $Path) { return $false }
+  try { return (Test-Path -LiteralPath $Path -ErrorAction Stop) } catch { return $false }
+}
+# 依次尝试：运行中的进程 -> 开始菜单快捷方式 -> App Paths 注册表 -> 常见安装目录
+function Resolve-ExePath {
+  param(
+    [Parameter(Mandatory = $true)][string]$ProcessName,
+    [Parameter(Mandatory = $true)][string[]]$NameHints,
+    [string[]]$ExeNames = @(),
+    [string[]]$CommonDirs = @()
+  )
+
+  # 1) 正在运行的进程（最准）
+  try {
+    $proc = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path } | Select-Object -First 1
+    if ($proc -and (Test-PathSafe $proc.Path)) {
+      return [pscustomobject]@{ Path = $proc.Path; Source = 'process' }
+    }
+  } catch { }
+
+  # 2) 开始菜单快捷方式（当前用户 + 所有用户）
+  $roots = @(
+    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+    (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs')
+  )
+  foreach ($root in $roots) {
+    if (-not (Test-PathSafe $root)) { continue }
+    $lnks = Get-ChildItem -LiteralPath $root -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue
+    foreach ($lnk in $lnks) {
+      $hit = $false
+      foreach ($hint in $NameHints) { if ($lnk.BaseName -like "*$hint*") { $hit = $true; break } }
+      if (-not $hit) { continue }
+      try {
+        $sh = New-Object -ComObject WScript.Shell
+        $target = $sh.CreateShortcut($lnk.FullName).TargetPath
+        if ($target -and (Test-PathSafe $target)) {
+          return [pscustomobject]@{ Path = $target; Source = "shortcut:$($lnk.Name)" }
+        }
+      } catch { }
+    }
+  }
+
+  # 3) App Paths 注册表
+  foreach ($hive in @('HKLM:', 'HKCU:')) {
+    foreach ($exe in $ExeNames) {
+      $key = "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$exe"
+      try {
+        $v = (Get-ItemProperty -Path $key -ErrorAction Stop).'(default)'
+        if ($v) {
+          $v = $v.Trim('"')
+          if (Test-PathSafe $v) { return [pscustomobject]@{ Path = $v; Source = "registry:$exe" } }
+        }
+      } catch { }
+    }
+  }
+
+  # 4) 常见安装目录
+  foreach ($dir in $CommonDirs) {
+    if (-not $dir -or -not (Test-PathSafe $dir)) { continue }
+    foreach ($exe in $ExeNames) {
+      $cand = Join-Path $dir $exe
+      if (Test-PathSafe $cand) { return [pscustomobject]@{ Path = $cand; Source = "dir:$dir" } }
+    }
+  }
+
+  return $null
+}
