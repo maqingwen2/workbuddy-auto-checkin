@@ -332,18 +332,20 @@ $form.Controls.Add($lv)
 # ---------- 日志 ----------
 $lblLog = New-Object System.Windows.Forms.Label
 $lblLog.Text = '日志预览'
-$lblLog.SetBounds(14, 494, 60, 20)
+$lblLog.SetBounds(14, 483, 62, 26)
+$lblLog.TextAlign = 'MiddleLeft'
 $form.Controls.Add($lblLog)
 
 $cboFilter = New-Object System.Windows.Forms.ComboBox
 $cboFilter.DropDownStyle = 'DropDownList'
-$cboFilter.SetBounds(78, 482, 130, 26)
+$cboFilter.SetBounds(80, 483, 130, 26)
 [void]$cboFilter.Items.AddRange(@('全部', 'WorkBuddy', '豆包'))
 $cboFilter.SelectedIndex = 0
 $form.Controls.Add($cboFilter)
 
 $lblUpdated = New-Object System.Windows.Forms.Label
-$lblUpdated.SetBounds(228, 486, 700, 20)
+$lblUpdated.SetBounds(220, 483, 700, 26)
+$lblUpdated.TextAlign = 'MiddleLeft'
 $lblUpdated.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 140)
 $lblUpdated.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
 $lblUpdated.Text = ''
