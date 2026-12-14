@@ -533,7 +533,14 @@ function Analyze-Card($hwnd, $layout) {
 
 # 不改变窗口焦点的“真实点击”：先两段移动到位（触发悬停），再按下抬起
 function Click-Raw($hwnd, $relX, $relY, $label) {
+  $hwnd = Get-LiveHwnd
+  if ($hwnd -eq [IntPtr]::Zero) { Write-Log ("窗口不可用，跳过：{0}" -f $label) 'ERROR'; return $false }
   $r = Get-Rect $hwnd
+  $ww = $r.Right - $r.Left; $hh = $r.Bottom - $r.Top
+  if ($ww -lt 600 -or $hh -lt 400) {
+    Write-Log ("窗口矩形异常 {0}x{1}，跳过：{2}" -f $ww, $hh, $label) 'ERROR'
+    return $false
+  }
   $x = $r.Left + $relX; $y = $r.Top + $relY
   [WB]::Move($x, ($y - 14))
   Start-Sleep -Milliseconds 90
@@ -541,7 +548,7 @@ function Click-Raw($hwnd, $relX, $relY, $label) {
   Start-Sleep -Milliseconds 120
   [WB]::ClickAt($x, $y)
   Start-Sleep -Milliseconds 250
-  Write-Log ("原始点击 {0} 窗口内({1},{2})" -f $label, $relX, $relY)
+  Write-Log ("原始点击 {0} 窗口({1},{2}) 相对({3},{4}) -> 屏幕({5},{6})" -f $label, $r.Left, $r.Top, $relX, $relY, $x, $y)
   return $true
 }
 
@@ -554,9 +561,10 @@ function Click-Rel($hwnd, $relX, $relY, $label) {
     return $false
   }
   if (-not [WB]::ForceForeground($hwnd)) { Write-Log "置前失败（$label），仍尝试点击" 'WARN' }
-  [WB]::ClickAt(($r.Left + $relX), ($r.Top + $relY))
+  $x = $r.Left + $relX; $y = $r.Top + $relY
+  [WB]::ClickAt($x, $y)
   Start-Sleep -Milliseconds 250
-  Write-Log ("点击 {0} 窗口内({1},{2})" -f $label, $relX, $relY)
+  Write-Log ("点击 {0} 窗口({1},{2}) 相对({3},{4}) -> 屏幕({5},{6})" -f $label, $r.Left, $r.Top, $relX, $relY, $x, $y)
   return $true
 }
 
@@ -591,9 +599,11 @@ function Open-Fuel($hwnd, $layout) {
     }
     [WB]::Esc()                      # 归位：避免菜单已展开时点名称区域反而收起
     Start-Sleep -Milliseconds 150
-    # 预热：先点一下标题栏空白处，确保窗口真正被激活（否则第一次点击可能只用于激活窗口）
-    [void](Click-Rel $hwnd 600 14 '标题栏(预热)')
-    Start-Sleep -Milliseconds 250
+    # 预热：窗口不在前台时，先点一下侧栏空白处激活（避免首次点击只用于激活）
+    if ([WB]::GetForegroundWindow() -ne (Get-LiveHwnd)) {
+      [void](Click-Rel $hwnd 150 200 '侧栏空白(预热)')
+      Start-Sleep -Milliseconds 250
+    }
     if (-not (Click-Rel $hwnd 60 $layout.AccountY '名称区域')) { continue }
     Start-Sleep -Milliseconds 700
     if ($off -eq $cands[0]) {
