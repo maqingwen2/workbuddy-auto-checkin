@@ -58,6 +58,8 @@ public class WB {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -274,12 +276,16 @@ function Wait-WindowReady($hwnd, [int]$TimeoutSec = 12) {
 
 # 空白窗口急救：最小化再还原，强制 Chromium 重绘
 function Invoke-RepaintNudge($hwnd) {
-  Write-Log '画面疑似未渲染，尝试最小化+还原强制重绘'
-  [void][WB]::ShowWindow($hwnd, 6)   # SW_MINIMIZE
-  Start-Sleep -Milliseconds 700
-  [void][WB]::ShowWindow($hwnd, 9)   # SW_RESTORE
-  Start-Sleep -Milliseconds 700
-  [void][WB]::ForceForeground($hwnd) | Out-Null
+  # 注意：不要用"最小化+还原"——还原失败会把窗口留在 -32000 最小化位置，导致后续坐标全错
+  Write-Log '画面疑似未渲染，尝试强制重绘（不改变窗口状态）'
+  try {
+    # RDW_INVALIDATE 0x1 | RDW_ALLCHILDREN 0x80 | RDW_UPDATENOW 0x100 | RDW_FRAME 0x400
+    [void][WB]::RedrawWindow($hwnd, [IntPtr]::Zero, [IntPtr]::Zero, 0x581)
+    # SWP_NOSIZE 0x1 | SWP_NOMOVE 0x2 | SWP_NOZORDER 0x4 | SWP_FRAMECHANGED 0x20
+    [void][WB]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x27)
+    Start-Sleep -Milliseconds 500
+    [void][WB]::ForceForeground($hwnd)
+  } catch { }
 }
 
 # 动态定位 WorkBuddy 可执行文件：常见安装目录 -> 运行中进程 -> 开始菜单快捷方式 -> App Paths
