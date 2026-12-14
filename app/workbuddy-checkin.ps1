@@ -187,6 +187,15 @@ public class WB {
     return mem;
   }
 
+  public static IntPtr GrabRect(int x, int y, int w, int h, out IntPtr screenDc, out IntPtr bmp) {
+    screenDc = GetDC(IntPtr.Zero);
+    IntPtr mem = CreateCompatibleDC(screenDc);
+    bmp = CreateCompatibleBitmap(screenDc, w, h);
+    SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screenDc, x, y, 0x00CC0020);
+    return mem;
+  }
+
   public static void ReleaseBitmap(IntPtr mem, IntPtr screenDc, IntPtr bmp) {
     DeleteObject(bmp); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screenDc);
   }
@@ -430,8 +439,8 @@ function Get-Rect($hwnd) {
 function Get-Layout($rect) {
   $h = $rect.Bottom - $rect.Top
   return @{
-    AccountY = [int]($h - 30)     # 左下名称/头像区域
-    FuelY    = [int]($h - 387)    # 弹出菜单里的 Buddy加油站（V5.11.3 实测 511 @H=898）
+    AccountY = [int]($h - 34)     # 左下名称/头像区域（V5.13.1 实测 861 @H=895）
+    FuelY    = [int]($h - 421)    # 菜单里的 Buddy加油站（V5.13.1 实测 474 @H=895）
     BandY0   = [int]($h - 122)    # 卡片按钮带扫描范围
     BandY1   = [int]($h - 62)
     TealY0   = [int]($h - 205)    # 「100 积分」文字区
@@ -582,19 +591,22 @@ function Open-Fuel($hwnd, $layout) {
     }
     [WB]::Esc()                      # 归位：避免菜单已展开时点名称区域反而收起
     Start-Sleep -Milliseconds 150
+    # 预热：先点一下标题栏空白处，确保窗口真正被激活（否则第一次点击可能只用于激活窗口）
+    [void](Click-Rel $hwnd 600 14 '标题栏(预热)')
+    Start-Sleep -Milliseconds 250
     if (-not (Click-Rel $hwnd 60 $layout.AccountY '名称区域')) { continue }
     Start-Sleep -Milliseconds 700
     if ($off -eq $cands[0]) {
       [void](Save-DebugShot $hwnd ('menu-after-account'))
     }
     $fuelY = [int]($layout.FuelY + $off)
-    [void](Click-Raw $hwnd 75 $fuelY ("Buddy加油站(偏移{0})" -f $off))
+    [void](Click-Raw $hwnd 110 $fuelY ("Buddy加油站(偏移{0})" -f $off))
     Start-Sleep -Milliseconds 900
     $info = Analyze-Card $hwnd $layout
 
     # 首次点击常被“悬停/聚焦”吃掉：同一位置再点一次
     if (-not $info.IsSignPage) {
-      [void](Click-Raw $hwnd 75 $fuelY ("Buddy加油站补点(偏移{0})" -f $off))
+      [void](Click-Raw $hwnd 110 $fuelY ("Buddy加油站补点(偏移{0})" -f $off))
       Start-Sleep -Milliseconds 900
       $info = Analyze-Card $hwnd $layout
     }
