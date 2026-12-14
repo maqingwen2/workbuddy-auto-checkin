@@ -94,13 +94,20 @@ function Show-MainWindow {
 
 function Start-App {
   if (-not (Test-Path -LiteralPath $ExePath)) { Write-Log "找不到 Exe：$ExePath" 'ERROR'; return $false }
-  Write-Log '豆包未运行，尝试启动进程…'
-  Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath)
-  for ($i = 0; $i -lt 20; $i++) {
+  Write-Log '豆包主窗口不可见，尝试启动 exe 唤醒（单实例激活）…'
+  try { Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath) }
+  catch { Write-Log "启动 exe 失败：$($_.Exception.Message)" 'WARN'; return $false }
+
+  for ($i = 0; $i -lt 15; $i++) {
     Start-Sleep -Seconds 1
-    if (Get-AppWindow -ne [IntPtr]::Zero) { return $true }
+    $h = Get-AppWindow
+    if ($h -ne [IntPtr]::Zero) {
+      Write-Log ("exe 唤醒成功（约 {0}s）" -f ($i + 1))
+      return $true
+    }
   }
-  return (Show-MainWindow)
+  Write-Log '启动 exe 后 15 秒内未出现主窗口' 'WARN'
+  return $false
 }
 
 function Register-Retry($nextRetry) {
@@ -135,8 +142,8 @@ $prevFg = [WB]::GetForegroundWindow()
 $hwnd = Get-AppWindow
 if ($hwnd -eq [IntPtr]::Zero) {
   if ($DryRun) { Write-Log '豆包未运行（DryRun 不启动）' 'WARN'; exit 2 }
-  $ok = Show-MainWindow
-  if (-not $ok) { $ok = Start-App }
+  $ok = Start-App
+  if (-not $ok) { $ok = Show-MainWindow }
   if (-not $ok) { Write-Log '无法唤出豆包主窗口' 'ERROR'; Register-Retry ($Retry + 1); exit 1 }
   $hwnd = Get-AppWindow
   if ($hwnd -eq [IntPtr]::Zero) {
