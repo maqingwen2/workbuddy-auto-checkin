@@ -57,6 +57,7 @@ public class WB {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -208,7 +209,25 @@ function Invoke-Capture {
 
 function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
 
+$script:Hwnd = [IntPtr]::Zero
+
 function Get-AppWindow { [WB]::FindMainWindow('WorkBuddy', 600, 400) }
+
+# 取一个"当前有效"的窗口句柄：应用唤醒时会重建窗口，旧句柄会变成 0 尺寸
+function Get-LiveHwnd {
+  $h = $script:Hwnd
+  if ($h -ne [IntPtr]::Zero -and [WB]::IsWindow($h) -and [WB]::IsWindowVisible($h)) {
+    $r = Get-Rect $h
+    if (($r.Right - $r.Left) -ge 600 -and ($r.Bottom - $r.Top) -ge 400) { return $h }
+  }
+  $new = Get-AppWindow
+  if ($new -ne [IntPtr]::Zero) {
+    if ($h -ne $new) { Write-Log ("窗口句柄更新：{0} -> {1}" -f $h, $new) }
+    $script:Hwnd = $new
+    return $new
+  }
+  return [IntPtr]::Zero
+}
 
 # 窗口是否"无响应"（不处理消息）
 function Test-Hung($hwnd) {
@@ -416,6 +435,14 @@ function Get-Layout($rect) {
 
 # 分析卡片：是否签到页（青色 100 积分）+ 按钮状态
 function Analyze-Card($hwnd, $layout) {
+  $hwnd = Get-LiveHwnd
+  if ($hwnd -eq [IntPtr]::Zero) {
+    return @{ Teal = 0; TealAbove = 0; IsPage1 = $false; DotY = 0; ButtonState = 'unknown'; ButtonY = 0; ButtonX = 215; ButtonDark = 0; ButtonLight = 0 }
+  }
+  $liveRect = Get-Rect $hwnd
+  if (($liveRect.Right - $liveRect.Left) -ge 600 -and ($liveRect.Bottom - $liveRect.Top) -ge 400) {
+    $layout = Get-Layout $liveRect
+  }
   $w = 0; $h = 0; $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
   $mem = [WB]::Grab($hwnd, [ref]$w, [ref]$h, [ref]$sd, [ref]$bm)
 
@@ -504,8 +531,14 @@ function Click-Raw($hwnd, $relX, $relY, $label) {
 }
 
 function Click-Rel($hwnd, $relX, $relY, $label) {
-  if (-not [WB]::ForceForeground($hwnd)) { Write-Log "置前失败（$label），仍尝试点击" 'WARN' }
+  $hwnd = Get-LiveHwnd
+  if ($hwnd -eq [IntPtr]::Zero) { Write-Log ("窗口不可用，跳过点击：{0}" -f $label) 'ERROR'; return $false }
   $r = Get-Rect $hwnd
+  if (($r.Right - $r.Left) -lt 600 -or ($r.Bottom - $r.Top) -lt 400) {
+    Write-Log ("窗口矩形异常 {0}x{1}，跳过点击：{2}" -f ($r.Right - $r.Left), ($r.Bottom - $r.Top), $label) 'ERROR'
+    return $false
+  }
+  if (-not [WB]::ForceForeground($hwnd)) { Write-Log "置前失败（$label），仍尝试点击" 'WARN' }
   [WB]::ClickAt(($r.Left + $relX), ($r.Top + $relY))
   Start-Sleep -Milliseconds 250
   Write-Log ("点击 {0} 窗口内({1},{2})" -f $label, $relX, $relY)
@@ -536,6 +569,11 @@ function Open-Fuel($hwnd, $layout) {
 
   $info = $null
   foreach ($off in $cands) {
+    $liveH = Get-LiveHwnd
+    if ($liveH -ne [IntPtr]::Zero) {
+      $lr = Get-Rect $liveH
+      if (($lr.Right - $lr.Left) -ge 600 -and ($lr.Bottom - $lr.Top) -ge 400) { $layout = Get-Layout $lr }
+    }
     [WB]::Esc()                      # 归位：避免菜单已展开时点名称区域反而收起
     Start-Sleep -Milliseconds 150
     if (-not (Click-Rel $hwnd 60 $layout.AccountY '名称区域')) { continue }
@@ -631,6 +669,8 @@ if ($hwnd -eq [IntPtr]::Zero) {
   $hwnd = Get-AppWindow
 }
 
+$script:Hwnd = $hwnd
+
 # 窗口存在不等于可用：等它真正渲染完成（避免对空白/冻结界面空点）
 if ($hwnd -ne [IntPtr]::Zero) {
   if (-not (Wait-WindowReady $hwnd 12)) {
@@ -640,6 +680,13 @@ if ($hwnd -ne [IntPtr]::Zero) {
       Register-Retry ($Retry + 1)
       exit 4
     }
+  }
+  # 应用可能重建窗口：重新取一次可用句柄
+  $hwnd = Get-LiveHwnd
+  if ($hwnd -eq [IntPtr]::Zero) {
+    Write-Log '唤醒后拿不到可用的窗口句柄' 'ERROR'
+    Register-Retry ($Retry + 1)
+    exit 4
   }
 }
 
