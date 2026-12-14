@@ -121,6 +121,10 @@ public class WB {
     return found;
   }
 
+  public static uint PidOf(IntPtr h) {
+    uint pid; GetWindowThreadProcessId(h, out pid); return pid;
+  }
+
   public static bool ForceForeground(IntPtr h) {
     if (h == IntPtr.Zero) return false;
     if (IsIconic(h)) ShowWindow(h, 9);
@@ -132,11 +136,21 @@ public class WB {
     bool a1 = AttachThreadInput(myThread, fgThread, true);
     bool a2 = AttachThreadInput(myThread, targetThread, true);
     BringWindowToTop(h);
-    bool ok = SetForegroundWindow(h);
+    SetForegroundWindow(h);
     if (a2) AttachThreadInput(myThread, targetThread, false);
     if (a1) AttachThreadInput(myThread, fgThread, false);
-    Thread.Sleep(250);
-    return GetForegroundWindow() == h;
+
+    // 判定放宽：目标窗口或同进程任意窗口在前台都算成功（应用可能把焦点给了子窗口）
+    uint myPid = PidOf(h);
+    for (int i = 0; i < 10; i++) {
+      IntPtr fgw = GetForegroundWindow();
+      if (fgw == h) return true;
+      uint fgPid = PidOf(fgw);
+      if (fgPid != 0 && fgPid == myPid) return true;
+      if (i == 3) { BringWindowToTop(h); SetForegroundWindow(h); }
+      Thread.Sleep(120);
+    }
+    return false;
   }
 
   public static void Move(int x, int y) {
@@ -490,7 +504,7 @@ function Click-Raw($hwnd, $relX, $relY, $label) {
 }
 
 function Click-Rel($hwnd, $relX, $relY, $label) {
-  if (-not [WB]::ForceForeground($hwnd)) { Write-Log "置前失败（$label）" 'WARN'; return $false }
+  if (-not [WB]::ForceForeground($hwnd)) { Write-Log "置前失败（$label），仍尝试点击" 'WARN' }
   $r = Get-Rect $hwnd
   [WB]::ClickAt(($r.Left + $relX), ($r.Top + $relY))
   Start-Sleep -Milliseconds 250
@@ -630,9 +644,8 @@ if ($hwnd -ne [IntPtr]::Zero) {
 }
 
 if (-not [WB]::ForceForeground($hwnd)) {
-  Write-Log "无法切换到前台（锁屏/被阻止），本轮跳过" 'WARN'
-  Register-Retry ($Retry + 1)
-  exit 3
+  Write-Log '置前判定为 false（可能是同进程其它窗口在前台），继续操作，以识别结果为准' 'WARN'
+  Start-Sleep -Milliseconds 300
 }
 
 $r = Get-Rect $hwnd
