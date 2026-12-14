@@ -57,6 +57,7 @@ public class WB {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
@@ -195,6 +196,59 @@ function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $Com
 
 function Get-AppWindow { [WB]::FindMainWindow('WorkBuddy', 600, 400) }
 
+# 窗口是否"无响应"（不处理消息）
+function Test-Hung($hwnd) {
+  try {
+    $out = [IntPtr]::Zero
+    $r = [WB]::SendMessageTimeout($hwnd, 0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$out)  # SMTO_ABORTIFHUNG
+    return ($r -eq [IntPtr]::Zero)
+  } catch { return $false }
+}
+
+# 画面是否已渲染：抽样卡片区域，颜色种类太少视为空白/未渲染
+function Test-Rendered($hwnd) {
+  $rect = Get-Rect $hwnd
+  $h = $rect.Bottom - $rect.Top
+  $x0 = $rect.Left + 10; $y0 = $rect.Top + [int]($h - 278)
+  $w = 290; $ht = [int]($h - 60) - [int]($h - 278)
+  if ($w -lt 50 -or $ht -lt 50) { return $false }
+  $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
+  $mem = [WB]::GrabRect($x0, $y0, $w, $ht, [ref]$sd, [ref]$bm)
+  $colors = @{}
+  for ($y = 0; $y -lt $ht; $y += 12) {
+    for ($x = 0; $x -lt $w; $x += 12) {
+      $c = "{0},{1},{2}" -f [WB]::R($mem, $x, $y), [WB]::G($mem, $x, $y), [WB]::B($mem, $x, $y)
+      if (-not $colors.ContainsKey($c)) { $colors[$c] = 1 }
+      if ($colors.Count -ge 8) { [WB]::ReleaseBitmap($mem, $sd, $bm); return $true }
+    }
+  }
+  $n = $colors.Count
+  [WB]::ReleaseBitmap($mem, $sd, $bm)
+  return ($n -ge 8)
+}
+
+# 等窗口"既可见、又响应、又有画面"
+function Wait-WindowReady($hwnd, [int]$TimeoutSec = 12) {
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 700
+    if (-not [WB]::IsWindowVisible($hwnd)) { continue }
+    if (Test-Hung $hwnd) { Write-Log '窗口可见但无响应，继续等待…' 'WARN'; continue }
+    if (Test-Rendered $hwnd) { return $true }
+  }
+  return $false
+}
+
+# 空白窗口急救：最小化再还原，强制 Chromium 重绘
+function Invoke-RepaintNudge($hwnd) {
+  Write-Log '画面疑似未渲染，尝试最小化+还原强制重绘'
+  [void][WB]::ShowWindow($hwnd, 6)   # SW_MINIMIZE
+  Start-Sleep -Milliseconds 700
+  [void][WB]::ShowWindow($hwnd, 9)   # SW_RESTORE
+  Start-Sleep -Milliseconds 700
+  [void][WB]::ForceForeground($hwnd) | Out-Null
+}
+
 # 动态定位 WorkBuddy 可执行文件：常见安装目录 -> 运行中进程 -> 开始菜单快捷方式 -> App Paths
 function Get-WbExe {
   if ($script:ExePath) { return $script:ExePath }
@@ -303,13 +357,8 @@ function Start-App {
   $exe = Get-WbExe
   if (-not $exe) { Write-Log '找不到 WorkBuddy 可执行文件' 'ERROR'; return $false }
 
-  $hidden = [WB]::FindWindow('WorkBuddy')
-  if ($hidden -ne [IntPtr]::Zero) {
-    Write-Log '检测到 WorkBuddy 窗口存在但不可见（关闭到了托盘），先尝试直接显示'
-    [void][WB]::ShowWindow($hidden, 9)
-    Start-Sleep -Milliseconds 600
-    if (Get-AppWindow) { Write-Log '显示成功'; return $true }
-    Write-Log '直接显示无效（应用自己管理可见性），尝试启动 exe 唤醒' 'WARN'
+  if ([WB]::FindWindow('WorkBuddy') -ne [IntPtr]::Zero) {
+    Write-Log '检测到 WorkBuddy 窗口存在但不可见（关闭到托盘），交由应用自身唤起（不强显，避免僵尸窗口）'
   }
 
   Write-Log ("正在启动：{0}" -f $exe)
@@ -566,6 +615,18 @@ if ($hwnd -eq [IntPtr]::Zero) {
   if ($DryRun) { Write-Log "WorkBuddy 未运行（DryRun 不启动）" 'WARN'; exit 2 }
   if (-not (Start-App)) { exit 1 }
   $hwnd = Get-AppWindow
+}
+
+# 窗口存在不等于可用：等它真正渲染完成（避免对空白/冻结界面空点）
+if ($hwnd -ne [IntPtr]::Zero) {
+  if (-not (Wait-WindowReady $hwnd 12)) {
+    Invoke-RepaintNudge $hwnd
+    if (-not (Wait-WindowReady $hwnd 8)) {
+      Write-Log '窗口已显示但画面未渲染完成，本轮放弃' 'ERROR'
+      Register-Retry ($Retry + 1)
+      exit 4
+    }
+  }
 }
 
 if (-not [WB]::ForceForeground($hwnd)) {
