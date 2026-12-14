@@ -202,7 +202,8 @@ $script:mutex = $null
 # 测试模式（SelfTest/SmokeTest/BuildOnly）不抢单实例锁，便于在控制台运行时做自检
 if (-not ($SelfTest -or $SmokeTest -or $BuildOnly)) {
   try {
-  $script:mutex = New-Object System.Threading.Mutex($false, 'Local\WorkBuddyCheckinGUI')
+    $mutexName = if ($env:WB_GUI_TEST -eq '1') { 'Local\WorkBuddyCheckinGUI_TEST' } else { 'Local\WorkBuddyCheckinGUI' }
+    $script:mutex = New-Object System.Threading.Mutex($false, $mutexName)
   if (-not $script:mutex.WaitOne(0)) {
     [void][System.Windows.Forms.MessageBox]::Show('控制台已经在运行了，请看右下角托盘图标。', '提示')
     exit 0
@@ -332,19 +333,19 @@ $form.Controls.Add($lv)
 # ---------- 日志 ----------
 $lblLog = New-Object System.Windows.Forms.Label
 $lblLog.Text = '日志预览'
-$lblLog.SetBounds(14, 483, 62, 26)
+$lblLog.SetBounds(14, 491, 62, 26)
 $lblLog.TextAlign = 'MiddleLeft'
 $form.Controls.Add($lblLog)
 
 $cboFilter = New-Object System.Windows.Forms.ComboBox
 $cboFilter.DropDownStyle = 'DropDownList'
-$cboFilter.SetBounds(80, 483, 130, 26)
+$cboFilter.SetBounds(80, 491, 130, 26)
 [void]$cboFilter.Items.AddRange(@('全部', 'WorkBuddy', '豆包'))
 $cboFilter.SelectedIndex = 0
 $form.Controls.Add($cboFilter)
 
 $lblUpdated = New-Object System.Windows.Forms.Label
-$lblUpdated.SetBounds(220, 483, 700, 26)
+$lblUpdated.SetBounds(220, 491, 700, 26)
 $lblUpdated.TextAlign = 'MiddleLeft'
 $lblUpdated.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 140)
 $lblUpdated.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
