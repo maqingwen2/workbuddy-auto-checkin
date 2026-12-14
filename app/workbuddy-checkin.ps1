@@ -578,6 +578,9 @@ function Open-Fuel($hwnd, $layout) {
     Start-Sleep -Milliseconds 150
     if (-not (Click-Rel $hwnd 60 $layout.AccountY '名称区域')) { continue }
     Start-Sleep -Milliseconds 700
+    if ($off -eq $cands[0]) {
+      [void](Save-DebugShot $hwnd ('menu-after-account'))
+    }
     $fuelY = [int]($layout.FuelY + $off)
     [void](Click-Raw $hwnd 75 $fuelY ("Buddy加油站(偏移{0})" -f $off))
     Start-Sleep -Milliseconds 900
@@ -607,6 +610,8 @@ function Open-Fuel($hwnd, $layout) {
 function Save-DebugShot($hwnd, $tag) {
   try {
     if (-not ('System.Drawing.Bitmap' -as [type])) { Add-Type -AssemblyName System.Drawing }
+    $hwnd = Get-LiveHwnd
+    if ($hwnd -eq [IntPtr]::Zero) { Write-Log "截图跳过：窗口不可用（$tag）" 'WARN'; return '' }
     $w = 0; $h = 0; $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
     $mem = [WB]::Grab($hwnd, [ref]$w, [ref]$h, [ref]$sd, [ref]$bm)
     $img = [System.Drawing.Image]::FromHbitmap($bm)
