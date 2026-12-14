@@ -587,16 +587,22 @@ function Save-State($s) {
 function Open-Fuel($hwnd, $layout) {
   $saved = [int](Get-State).FuelOffset
   $cands = @()
-  $pool = if ($DryRun) { @($saved, 0) } else { @($saved, 0, -18, 18, -36, 36, -54, 54, -72, 72) }
+  # 0 放在最前：它是按实测校准的基准值，应优先尝试；历史偏移仅作后备
+  $pool = if ($DryRun) { @(0) } else { @(0, $saved, -18, 18, -36, 36, -54, 54, -72, 72) }
   foreach ($o in $pool) { if ($cands -notcontains $o) { $cands += $o } }
 
   $info = $null
   foreach ($off in $cands) {
-    $liveH = Get-LiveHwnd
-    if ($liveH -ne [IntPtr]::Zero) {
-      $lr = Get-Rect $liveH
-      if (($lr.Right - $lr.Left) -ge 600 -and ($lr.Bottom - $lr.Top) -ge 400) { $layout = Get-Layout $lr }
+    # 等句柄真正可用（应用唤醒时会重建窗口），避免用 0x0 矩形算坐标
+    $liveH = [IntPtr]::Zero
+    for ($wi = 0; $wi -lt 12; $wi++) {
+      $liveH = Get-LiveHwnd
+      if ($liveH -ne [IntPtr]::Zero) { break }
+      Start-Sleep -Milliseconds 400
     }
+    if ($liveH -eq [IntPtr]::Zero) { Write-Log '窗口句柄不可用，结束本轮唤出' 'ERROR'; break }
+    $lr = Get-Rect $liveH
+    if (($lr.Right - $lr.Left) -ge 600 -and ($lr.Bottom - $lr.Top) -ge 400) { $layout = Get-Layout $lr }
     [WB]::Esc()                      # 归位：避免菜单已展开时点名称区域反而收起
     Start-Sleep -Milliseconds 150
     # 预热：窗口不在前台时，先点一下侧栏空白处激活（避免首次点击只用于激活）
@@ -714,12 +720,27 @@ if ($hwnd -ne [IntPtr]::Zero) {
       exit 4
     }
   }
-  # 应用可能重建窗口：重新取一次可用句柄
-  $hwnd = Get-LiveHwnd
+  # 应用可能重建窗口：轮询等待一个可用的句柄（最多 10 秒）
+  $hwnd = [IntPtr]::Zero
+  for ($wi = 0; $wi -lt 20; $wi++) {
+    $hwnd = Get-LiveHwnd
+    if ($hwnd -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 500
+  }
   if ($hwnd -eq [IntPtr]::Zero) {
     Write-Log '唤醒后拿不到可用的窗口句柄' 'ERROR'
     Register-Retry ($Retry + 1)
     exit 4
+  }
+}
+
+# 句柄可能刚就绪：重新取矩形并重算布局，避免用 0x0 算出负数坐标
+$hwnd = Get-LiveHwnd
+if ($hwnd -ne [IntPtr]::Zero) {
+  $r = Get-Rect $hwnd
+  if (($r.Right - $r.Left) -ge 600 -and ($r.Bottom - $r.Top) -ge 400) {
+    $layout = Get-Layout $r
+    Write-Log ("校正布局：窗口 {0},{1} 尺寸 {2}x{3}" -f $r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top))
   }
 }
 
