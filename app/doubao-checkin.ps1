@@ -30,17 +30,7 @@ foreach ($d in @($DataDir, $DebugDir)) {
 
 $script:LogFile = $LogFile
 
-function Get-Config {
-  $def = [pscustomobject]@{ Time = '09:30'; JitterSeconds = 60; Enabled = $true }
-  if (-not (Test-Path -LiteralPath $ConfigFile)) { return $def }
-  try {
-    $j = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (-not $j.Time) { $j = $def }
-    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = 60 }
-    return $j
-  } catch { return $def }
-}
-
+function Get-Config { Get-SignConfig -Path $ConfigFile -DefTime '09:30' -DefJitter 60 }
 function Get-AppWindow {
   $h = [WB]::FindByTitleContains('豆包', 600, 400)
   if ($h -ne [IntPtr]::Zero) { return $h }
@@ -139,24 +129,9 @@ function Start-App {
 }
 
 function Register-Retry($nextRetry) {
-  if ($DryRun) { return }
-  if ($nextRetry -ge $MaxRetry) { Write-Log "已达最大重试次数（$MaxRetry）" 'WARN'; return }
-  $when = (Get-Date).AddMinutes(20)
-  $ps1 = Join-Path $ScriptDir 'doubao-checkin.ps1'
-  $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$ps1"" -Now -Retry $nextRetry"
-  $st = $when.ToString('HH:mm')
-  $attempts = @(
-    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('yyyy/MM/dd')) /F",
-    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('MM/dd/yyyy')) /F",
-    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /F"
-  )
-  foreach ($cmd in $attempts) {
-    $r = Invoke-Capture $cmd
-    if ($r.Code -eq 0) { Write-Log ("已安排一次性重试：{0}（第 {1}/{2} 次）" -f $st, $nextRetry, $MaxRetry); return }
-  }
-  Write-Log '安排重试失败' 'ERROR'
+  Register-RetryTask -ScriptPath (Join-Path $ScriptDir 'doubao-checkin.ps1') -RetryTask $RetryTask `
+    -NextRetry $nextRetry -MaxRetry $MaxRetry -DryRun:$DryRun
 }
-
 # ---------------- 主流程 ----------------
 $cfg = Get-Config
 Write-Log "=== 开始$(if($DryRun){'（DryRun）'}) Retry=$Retry Now=$Now ==="

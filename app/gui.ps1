@@ -38,29 +38,11 @@ $Targets = @(
   }
 )
 
+. "$ScriptDir\lib\common.ps1"
+
 function Get-Target([string]$key) { $Targets | Where-Object { $_.Key -eq $key } | Select-Object -First 1 }
 
-function Invoke-Capture {
-  param([string]$CommandLine)
-  $old = $ErrorActionPreference
-  $ErrorActionPreference = 'SilentlyContinue'
-  try {
-    $out = & cmd.exe /c "$CommandLine 2>&1"
-    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = (($out | Out-String).Trim()) }
-  } catch { return [pscustomobject]@{ Code = -1; Out = "$_" } } finally { $ErrorActionPreference = $old }
-}
-function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
-
-function Get-Config($t) {
-  $def = [pscustomobject]@{ Time = $t.DefTime; JitterSeconds = $t.DefJitter }
-  if (-not (Test-Path -LiteralPath $t.Config)) { return $def }
-  try {
-    $j = Get-Content -LiteralPath $t.Config -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (-not $j.Time) { return $def }
-    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = $t.DefJitter }
-    return $j
-  } catch { return $def }
-}
+function Get-Config($t) { Get-SignConfig -Path $t.Config -DefTime $t.DefTime -DefJitter $t.DefJitter }
 
 function Save-Config($t, $time, $jitter) {
   $obj = [pscustomobject]@{ Time = $time; JitterSeconds = [int]$jitter }
@@ -121,18 +103,29 @@ function Get-DailySummary($Blocks) {
   return @($rows)
 }
 
+function Get-TaskInfoCom($t) {
+  try {
+    $svc = New-Object -ComObject Schedule.Service
+    $svc.Connect()
+    $task = $svc.GetFolder('\').GetTask($t.Task)
+    return [pscustomobject]@{ Enabled = [bool]$task.Enabled; Via = 'COM' }
+  } catch { return $null }
+}
+
 function Get-TaskInfo($t) {
+  # 1) 首选：直接读任务 XML（最快，无需 COM）
   $raw = $null
   $taskFile = Join-Path $env:WINDIR "System32\Tasks\$($t.Task)"
-  if (Test-Path -LiteralPath $taskFile) {
-    try { $raw = Get-Content -LiteralPath $taskFile -Raw -ErrorAction Stop } catch { $raw = $null }
+  try { if (Test-Path -LiteralPath $taskFile) { $raw = Get-Content -LiteralPath $taskFile -Raw -ErrorAction Stop } } catch { $raw = $null }
+  if ($raw) {
+    try {
+      $xml = [xml]$raw
+      $enabled = $xml.Task.Settings.Enabled
+      return [pscustomobject]@{ Enabled = ($enabled -eq 'true'); Via = 'XML' }
+    } catch { }
   }
-  if (-not $raw) { return $null }
-  try {
-    $xml = [xml]$raw
-    $enabled = $xml.Task.Settings.Enabled
-    return [pscustomobject]@{ Enabled = ($enabled -eq 'true') }
-  } catch { return $null }
+  # 2) 回退：COM 查询（XML 读不到/无权限时）
+  return (Get-TaskInfoCom $t)
 }
 
 function Ensure-Task($t, $time, $jitter) {
@@ -176,7 +169,8 @@ if ($AutoInstall) {
   foreach ($t in $Targets) {
     $cfg = Get-Config $t
     if (-not (Test-Path -LiteralPath $t.Config)) { Save-Config $t $cfg.Time $cfg.JitterSeconds }
-    [void](Ensure-Task $t $cfg.Time $cfg.JitterSeconds)
+    # 仅当任务不存在时才创建；已存在则保持现状（不覆盖用户“关闭自动”的选择）
+    if (-not (Get-TaskInfo $t)) { [void](Ensure-Task $t $cfg.Time $cfg.JitterSeconds) }
   }
 }
 
@@ -383,6 +377,96 @@ $miExit.Text = '退出（并关闭全部自动签到）'
 [void]$menu.Items.AddRange(@($miOpen, $miRunW, $miRunD, $miSep, $miExit))
 $tray.ContextMenuStrip = $menu
 
+# ---------------- 增量日志解析 ----------------
+# 每次只读取文件的新增字节（按字节找完整行，避免多字节字符被截断）
+$script:LogStates = @{}
+
+function Update-LogBlocks($t) {
+  if (-not $script:LogStates.ContainsKey($t.Key)) {
+    $script:LogStates[$t.Key] = [pscustomobject]@{ Offset = [long]0; Partial = [byte[]]@(); Blocks = @(); Open = $null }
+  }
+  $st = $script:LogStates[$t.Key]
+  if (-not (Test-Path -LiteralPath $t.Log)) {
+    $st.Offset = [long]0; $st.Partial = [byte[]]@(); $st.Blocks = @(); $st.Open = $null
+    return @()
+  }
+  $len = (Get-Item -LiteralPath $t.Log).Length
+  if ($len -lt $st.Offset) {   # 日志已轮转/截断：从头重读
+    $st.Offset = [long]0; $st.Partial = [byte[]]@(); $st.Blocks = @(); $st.Open = $null
+  }
+  if ($len -gt $st.Offset) {
+    $fs = [System.IO.File]::Open($t.Log, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      [void]$fs.Seek($st.Offset, [System.IO.SeekOrigin]::Begin)
+      $buf = New-Object byte[] ($len - $st.Offset)
+      $n = $fs.Read($buf, 0, $buf.Length)
+    } finally { $fs.Dispose() }
+
+    if ($n -gt 0) {
+      $oldPart = $st.Partial
+      if ($oldPart.Length -gt 0) {
+        $combined = New-Object byte[] ($oldPart.Length + $n)
+        [Array]::Copy($oldPart, 0, $combined, 0, $oldPart.Length)
+        [Array]::Copy($buf, 0, $combined, $oldPart.Length, $n)
+      } else { $combined = $buf }
+
+      $lastNL = -1
+      for ($i = $combined.Length - 1; $i -ge 0; $i--) { if ($combined[$i] -eq 10) { $lastNL = $i; break } }
+
+      if ($lastNL -lt 0) {
+        $st.Partial = $combined                       # 只有半行，等下次
+      } else {
+        $complete = New-Object byte[] ($lastNL + 1)
+        [Array]::Copy($combined, 0, $complete, 0, $lastNL + 1)
+        $st.Offset = $st.Offset + ($lastNL + 1 - $oldPart.Length)
+        $restLen = $combined.Length - ($lastNL + 1)
+        $st.Partial = if ($restLen -gt 0) { $combined[($lastNL + 1)..($combined.Length - 1)] } else { [byte[]]@() }
+
+        $text = [System.Text.Encoding]::UTF8.GetString($complete).TrimStart([char]0xFEFF)
+        foreach ($ln in ($text -split "`n")) {
+          $line = $ln.TrimEnd("`r")
+          if (-not $line) { continue }
+          if ($line -match '^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \[INFO\] === 开始') {
+            if ($st.Open) { $st.Blocks = @($st.Blocks) + $st.Open }
+            $st.Open = [pscustomobject]@{ Date = $matches[1]; Start = $matches[2]; Result = 'running'; Source = $t.Name }
+            continue
+          }
+          if ($line -match '=== 结束（([a-z\-]+)）' -and $st.Open) {
+            $st.Open.Result = $matches[1]
+            $st.Blocks = @($st.Blocks) + $st.Open
+            $st.Open = $null
+          }
+        }
+        if ($st.Blocks.Count -gt 400) { $st.Blocks = @($st.Blocks | Select-Object -Last 400) }
+      }
+    }
+  }
+
+  $out = @($st.Blocks)
+  if ($st.Open) { $out += $st.Open }
+  return $out
+}
+
+# 刷新异常不再静默吞掉：写入 data\gui-error.log 并在界面提示
+function Write-GuiError([string]$msg) {
+  try {
+    Add-Content -LiteralPath (Join-Path $DataDir 'gui-error.log') -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg) -Encoding UTF8
+  } catch { }
+}
+
+function Invoke-RefreshSafe {
+  try {
+    Refresh-All
+    try { $lblUpdated.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 140) } catch { }
+  } catch {
+    $pos = ($_.InvocationInfo.PositionMessage -replace "`r?`n", ' ')
+    Write-GuiError ("Refresh-All: " + $_.Exception.Message + " @ " + $pos)
+    try {
+      $lblUpdated.ForeColor = [System.Drawing.Color]::FromArgb(190, 60, 60)
+      $lblUpdated.Text = '刷新失败：' + $_.Exception.Message + '（详见 data\gui-error.log）'
+    } catch { }
+  }
+}
 # ---------------- 刷新 ----------------
 function Refresh-All {
   $allRows = @()
@@ -412,7 +496,7 @@ function Refresh-All {
       $p.Enable.Enabled = $true; $p.Disable.Enabled = $false
     }
 
-    $blocks = Get-RunBlocks $t.Log $t.Name
+    $blocks = Update-LogBlocks $t
     $rows = Get-DailySummary $blocks
     $allRows += $rows
 
@@ -506,7 +590,7 @@ foreach ($t in $Targets) {
     } else {
       [void][System.Windows.Forms.MessageBox]::Show("保存失败（退出码 $($res.Code)）。若提示拒绝访问，请点「修复权限」。", '错误')
     }
-    Refresh-All
+    Invoke-RefreshSafe
   }.GetNewClosure())
 
   $p.Run.Add_Click({ $tt = Get-Target $tk; Start-Run $tt }.GetNewClosure())
@@ -515,7 +599,7 @@ foreach ($t in $Targets) {
     $tt = Get-Target $tk
     $ok = Set-TaskEnabled $tt $true
     Start-Sleep -Milliseconds 500
-    Refresh-All
+    Invoke-RefreshSafe
     $now = Get-TaskInfo $tt
     if (-not $ok -or ($now -and -not $now.Enabled)) {
       [void][System.Windows.Forms.MessageBox]::Show(
@@ -525,7 +609,7 @@ foreach ($t in $Targets) {
 
   $p.Disable.Add_Click({
     $tt = Get-Target $tk
-    if (Set-TaskEnabled $tt $false) { Refresh-All } else {
+    if (Set-TaskEnabled $tt $false) { Invoke-RefreshSafe } else {
       [void][System.Windows.Forms.MessageBox]::Show('关闭失败。', '错误')
     }
   }.GetNewClosure())
@@ -544,11 +628,11 @@ foreach ($t in $Targets) {
       if ($res.Ok) { [void][System.Windows.Forms.MessageBox]::Show('已重建计划任务。', '完成') }
       else { [void][System.Windows.Forms.MessageBox]::Show("重建失败（$($res.Code)）。", '错误') }
     } catch { [void][System.Windows.Forms.MessageBox]::Show('提权被取消：' + $_.Exception.Message, '修复权限') }
-    Refresh-All
+    Invoke-RefreshSafe
   }.GetNewClosure())
 }
 
-$cboFilter.Add_SelectedIndexChanged({ try { Refresh-All } catch { } })
+$cboFilter.Add_SelectedIndexChanged({ Invoke-RefreshSafe })
 
 $form.Add_FormClosing({
   param($s, $e)
@@ -561,7 +645,7 @@ $form.Add_FormClosing({
 
 function Show-Panel {
   $form.Show(); $form.WindowState = 'Normal'; [void]$form.Activate()
-  try { Refresh-All } catch { }
+  Invoke-RefreshSafe
 }
 $miOpen.Add_Click({ Show-Panel })
 $miRunW.Add_Click({ Start-Run (Get-Target 'workbuddy') })
@@ -580,11 +664,11 @@ $miExit.Add_Click({
   [System.Environment]::Exit(0)
 })
 
-$form.Add_Shown({ try { Refresh-All } catch { } })
+$form.Add_Shown({ Invoke-RefreshSafe })
 
 $autoTimer = New-Object System.Windows.Forms.Timer
 $autoTimer.Interval = 15000
-$autoTimer.Add_Tick({ try { Refresh-All } catch { } })
+$autoTimer.Add_Tick({ Invoke-RefreshSafe })
 $autoTimer.Start()
 
 if ($AutoClose -gt 0) {
@@ -603,6 +687,11 @@ if ($SmokeTest) {
   }
   foreach ($t in $Targets) {
     "dtp[{0}] = {1}" -f $t.Name, $panels[$t.Key].Dtp.Value.ToString('HH:mm')
+  }
+  foreach ($t in $Targets) {
+    $full = @(Get-RunBlocks $t.Log $t.Name).Count
+    $inc = @(Update-LogBlocks $t).Count
+    "blocks[{0}] incremental={1} full={2}" -f $t.Name, $inc, $full
   }
   "histRows=$($lv.Items.Count) logChars=$($txtLog.Text.Length)"
   exit 0

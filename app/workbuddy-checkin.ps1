@@ -23,206 +23,15 @@ $RetryTask  = 'WorkBuddyRetry'
 $MaxRetry   = 3
 if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
 
-function Get-Config {
-  $def = [pscustomobject]@{ Time = '09:00'; JitterSeconds = 30 }
-  if (-not (Test-Path -LiteralPath $ConfigFile)) { return $def }
-  try {
-    $j = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (-not $j.Time) { return $def }
-    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = 30 }
-    return $j
-  } catch { return $def }
-}
+$DebugDir = Join-Path $DataDir 'debug'
+if (-not (Test-Path -LiteralPath $DebugDir)) { New-Item -ItemType Directory -Path $DebugDir -Force | Out-Null }
+. "$ScriptDir\lib\common.ps1"
+$script:LogFile = $LogFile
 
-function Write-Log {
-  param([string]$Message, [string]$Level = 'INFO')
-  $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-  Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
-  Write-Host $line
-}
-
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-
-public class WB {
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
-  public delegate bool EnumProc(IntPtr h, IntPtr l);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
-  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-  [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
-  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
-  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, IntPtr e);
-  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
-  [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
-  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
-  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
-  [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
-  [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
-  [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr o);
-  [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr dc, int x, int y);
-  [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr d, int dx, int dy, int w, int h, IntPtr s, int sx, int sy, uint rop);
-  [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
-
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-
-  public static IntPtr FindWindow(string title) {
-    IntPtr found = IntPtr.Zero;
-    EnumWindows((h, l) => {
-      int len = GetWindowTextLength(h);
-      if (len <= 0) return true;
-      var sb = new StringBuilder(len + 1);
-      GetWindowText(h, sb, sb.Capacity);
-      if (sb.ToString() != title) return true;
-      var cb = new StringBuilder(256);
-      GetClassName(h, cb, 256);
-      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
-      found = h;
-      return false;
-    }, IntPtr.Zero);
-    return found;
-  }
-
-  // 可见主窗口：标题包含 sub + Chromium 窗口 + 可见 + 尺寸达标，取面积最大
-  public static IntPtr FindMainWindow(string sub, int minW, int minH) {
-    IntPtr found = IntPtr.Zero;
-    int bestArea = 0;
-    EnumWindows((h, l) => {
-      int len = GetWindowTextLength(h);
-      if (len <= 0) return true;
-      var sb = new StringBuilder(len + 1);
-      GetWindowText(h, sb, sb.Capacity);
-      if (sb.ToString().IndexOf(sub, StringComparison.Ordinal) < 0) return true;
-      var cb = new StringBuilder(256);
-      GetClassName(h, cb, 256);
-      if (cb.ToString() != "Chrome_WidgetWin_1") return true;
-      if (!IsWindowVisible(h)) return true;
-      RECT r; GetWindowRect(h, out r);
-      int w = r.Right - r.Left, ht = r.Bottom - r.Top;
-      if (w < minW || ht < minH) return true;
-      int area = w * ht;
-      if (area > bestArea) { bestArea = area; found = h; }
-      return true;
-    }, IntPtr.Zero);
-    return found;
-  }
-
-  public static uint PidOf(IntPtr h) {
-    uint pid; GetWindowThreadProcessId(h, out pid); return pid;
-  }
-
-  public static bool ForceForeground(IntPtr h) {
-    if (h == IntPtr.Zero) return false;
-    if (IsIconic(h)) ShowWindow(h, 9);
-    uint pid;
-    IntPtr fg = GetForegroundWindow();
-    uint fgThread = GetWindowThreadProcessId(fg, out pid);
-    uint myThread = GetCurrentThreadId();
-    uint targetThread = GetWindowThreadProcessId(h, out pid);
-    bool a1 = AttachThreadInput(myThread, fgThread, true);
-    bool a2 = AttachThreadInput(myThread, targetThread, true);
-    BringWindowToTop(h);
-    SetForegroundWindow(h);
-    if (a2) AttachThreadInput(myThread, targetThread, false);
-    if (a1) AttachThreadInput(myThread, fgThread, false);
-
-    // 判定放宽：目标窗口或同进程任意窗口在前台都算成功（应用可能把焦点给了子窗口）
-    uint myPid = PidOf(h);
-    for (int i = 0; i < 10; i++) {
-      IntPtr fgw = GetForegroundWindow();
-      if (fgw == h) return true;
-      uint fgPid = PidOf(fgw);
-      if (fgPid != 0 && fgPid == myPid) return true;
-      if (i == 3) { BringWindowToTop(h); SetForegroundWindow(h); }
-      Thread.Sleep(120);
-    }
-    return false;
-  }
-
-  public static void Move(int x, int y) {
-    SetCursorPos(x, y);
-  }
-
-  public static void ClickAt(int x, int y) {
-    SetCursorPos(x, y);
-    Thread.Sleep(50);
-    mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
-    Thread.Sleep(50);
-    mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
-  }
-
-  public static void Esc() {
-    keybd_event(0x1B, 0, 0, IntPtr.Zero);
-    Thread.Sleep(25);
-    keybd_event(0x1B, 0, 2, IntPtr.Zero);
-    Thread.Sleep(120);
-  }
-
-  public static IntPtr Grab(IntPtr hwnd, out int w, out int h, out IntPtr screenDc, out IntPtr bmp) {
-    RECT r;
-    GetWindowRect(hwnd, out r);
-    w = r.Right - r.Left; h = r.Bottom - r.Top;
-    screenDc = GetDC(IntPtr.Zero);
-    IntPtr mem = CreateCompatibleDC(screenDc);
-    bmp = CreateCompatibleBitmap(screenDc, w, h);
-    SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, w, h, screenDc, r.Left, r.Top, 0x00CC0020);
-    return mem;
-  }
-
-  public static IntPtr GrabRect(int x, int y, int w, int h, out IntPtr screenDc, out IntPtr bmp) {
-    screenDc = GetDC(IntPtr.Zero);
-    IntPtr mem = CreateCompatibleDC(screenDc);
-    bmp = CreateCompatibleBitmap(screenDc, w, h);
-    SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, w, h, screenDc, x, y, 0x00CC0020);
-    return mem;
-  }
-
-  public static void ReleaseBitmap(IntPtr mem, IntPtr screenDc, IntPtr bmp) {
-    DeleteObject(bmp); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screenDc);
-  }
-
-  public static int R(IntPtr dc, int x, int y) { return (int)(GetPixel(dc, x, y) & 0xFF); }
-  public static int G(IntPtr dc, int x, int y) { return (int)((GetPixel(dc, x, y) >> 8) & 0xFF); }
-  public static int B(IntPtr dc, int x, int y) { return (int)((GetPixel(dc, x, y) >> 16) & 0xFF); }
-}
-'@ -ErrorAction Stop
-
-[void][WB]::SetProcessDPIAware()
-
-function Invoke-Capture {
-  param([string]$CommandLine)
-  $old = $ErrorActionPreference
-  $ErrorActionPreference = 'SilentlyContinue'
-  try {
-    $out = & cmd.exe /c "$CommandLine 2>&1"
-    return @{ Code = $LASTEXITCODE; Out = (($out | Out-String).Trim()) }
-  } catch { return @{ Code = -1; Out = "$_" } } finally { $ErrorActionPreference = $old }
-}
-
-function Invoke-Quiet { param([string]$CommandLine); return (Invoke-Capture $CommandLine).Code }
-
+function Get-Config { Get-SignConfig -Path $ConfigFile -DefTime '09:00' -DefJitter 30 }
 $script:Hwnd = [IntPtr]::Zero
 
-function Get-AppWindow { [WB]::FindMainWindow('WorkBuddy', 600, 400) }
+function Get-AppWindow { [WB]::FindByTitleContains('WorkBuddy', 600, 400) }
 
 # 取一个"当前有效"的窗口句柄：应用唤醒时会重建窗口，旧句柄会变成 0 尺寸
 function Get-LiveHwnd {
@@ -336,76 +145,11 @@ function Get-WbExe {
 }
 
 # 点击托盘图标唤醒（含溢出区）
-function Invoke-TrayIcon {
-  param([string]$NamePattern)
-  try {
-    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
-    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
-  } catch { Write-Log "UIAutomation 不可用：$($_.Exception.Message)" 'WARN'; return $false }
-
-  $AE = [System.Windows.Automation.AutomationElement]
-  $TS = [System.Windows.Automation.TreeScope]
-  $root = $AE::RootElement
-
-  function Find-Btn($parent, [string]$pattern) {
-    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-    foreach ($b in $parent.FindAll($TS::Descendants, $cond)) {
-      try { if ($b.Current.Name -like "*$pattern*") { return $b } } catch { }
-    }
-    return $null
-  }
-  function Do-Click($el) {
-    try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return $true } catch { }
-    try {
-      $r = $el.Current.BoundingRectangle
-      if ($r.Width -gt 0) { [WB]::ClickAt([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); return $true }
-    } catch { }
-    return $false
-  }
-
-  $taskbar = $root.FindFirst($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Shell_TrayWnd')))
-  if (-not $taskbar) { Write-Log '找不到任务栏' 'WARN'; return $false }
-
-  $btn = Find-Btn $taskbar $NamePattern
-  if ($btn) {
-    Write-Log ("托盘可见区图标：{0}" -f $btn.Current.Name)
-    return (Do-Click $btn)
-  }
-
-  $overflow = $null
-  $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-  foreach ($b in $taskbar.FindAll($TS::Descendants, $cond)) {
-    try { if ($b.Current.Name -match '隐藏|hidden|溢出|overflow') { $overflow = $b; break } } catch { }
-  }
-  if (-not $overflow) { Write-Log '没找到展开按钮（∧）' 'WARN'; return $false }
-
-  Write-Log ("展开通知区域：{0}" -f $overflow.Current.Name)
-  [void](Do-Click $overflow)
-  Start-Sleep -Milliseconds 900
-
-  foreach ($child in $root.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
-    try {
-      if ($child.Current.ClassName -match 'Overflow|NotifyIcon|XamlIsland') {
-        $b2 = Find-Btn $child $NamePattern
-        if ($b2) {
-          Write-Log ("溢出区图标：{0}" -f $b2.Current.Name)
-          $ok = Do-Click $b2
-          Start-Sleep -Milliseconds 400
-          return $ok
-        }
-      }
-    } catch { }
-  }
-  Write-Log ("溢出区没找到含「{0}」的图标" -f $NamePattern) 'WARN'
-  [WB]::Esc()
-  return $false
-}
-
 function Start-App {
   $exe = Get-WbExe
   if (-not $exe) { Write-Log '找不到 WorkBuddy 可执行文件' 'ERROR'; return $false }
 
-  if ([WB]::FindWindow('WorkBuddy') -ne [IntPtr]::Zero) {
+  if ([WB]::FindByTitle('WorkBuddy') -ne [IntPtr]::Zero) {
     Write-Log '检测到 WorkBuddy 窗口存在但不可见（关闭到托盘），交由应用自身唤起（不强显，避免僵尸窗口）'
   }
 
@@ -506,7 +250,7 @@ function Analyze-Card($hwnd, $layout) {
     try {
       if (-not ('System.Drawing.Bitmap' -as [type])) { Add-Type -AssemblyName System.Drawing }
       $img = [System.Drawing.Image]::FromHbitmap($bm)
-      $file = Join-Path $DataDir ("debug-unknown-{0}.png" -f (Get-Date -Format 'HHmmss'))
+      $file = Join-Path $DebugDir ("debug-unknown-{0}.png" -f (Get-Date -Format 'HHmmss'))
       $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
       Write-Log "识别不到按钮，已存截图：$file" 'WARN'
     } catch { }
@@ -613,7 +357,7 @@ function Open-Fuel($hwnd, $layout) {
     if (-not (Click-Rel $hwnd 60 $layout.AccountY '名称区域')) { continue }
     Start-Sleep -Milliseconds 700
     if ($off -eq $cands[0]) {
-      [void](Save-DebugShot $hwnd ('menu-after-account'))
+      [void](Save-WindowShot $hwnd ('menu-after-account'))
     }
     $fuelY = [int]($layout.FuelY + $off)
     [void](Click-Raw $hwnd 110 $fuelY ("Buddy加油站(偏移{0})" -f $off))
@@ -641,42 +385,20 @@ function Open-Fuel($hwnd, $layout) {
   return $info
 }
 
-function Save-DebugShot($hwnd, $tag) {
+function Save-WindowShot($hwnd, $tag) {
   try {
-    if (-not ('System.Drawing.Bitmap' -as [type])) { Add-Type -AssemblyName System.Drawing }
     $hwnd = Get-LiveHwnd
     if ($hwnd -eq [IntPtr]::Zero) { Write-Log "截图跳过：窗口不可用（$tag）" 'WARN'; return '' }
-    $w = 0; $h = 0; $sd = [IntPtr]::Zero; $bm = [IntPtr]::Zero
-    $mem = [WB]::Grab($hwnd, [ref]$w, [ref]$h, [ref]$sd, [ref]$bm)
-    $img = [System.Drawing.Image]::FromHbitmap($bm)
-    $file = Join-Path $DataDir ("debug-{0}-{1}.png" -f $tag, (Get-Date -Format 'HHmmss'))
-    $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
-    [WB]::ReleaseBitmap($mem, $sd, $bm)
-    Write-Log "已保存截图：$file"
-    return $file
+    $r = Get-Rect $hwnd
+    $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+    if ($w -lt 1 -or $h -lt 1) { return '' }
+    return (Save-DebugShot -X $r.Left -Y $r.Top -W $w -H $h -Tag $tag -Dir $DebugDir)
   } catch { Write-Log "截图失败：$_" 'WARN'; return '' }
 }
-
 function Register-Retry($nextRetry) {
-  if ($DryRun) { return }
-  if ($nextRetry -ge $MaxRetry) { Write-Log "已达最大重试次数（$MaxRetry）" 'WARN'; return }
-  $when = (Get-Date).AddMinutes(20)
-  $ps1 = Join-Path $ScriptDir 'workbuddy-checkin.ps1'
-  $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$ps1"" -Now -Retry $nextRetry"
-  $st = $when.ToString('HH:mm')
-  $attempts = @(
-    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('yyyy/MM/dd')) /F",
-    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('MM/dd/yyyy')) /F",
-    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /F"
-  )
-  foreach ($cmd in $attempts) {
-    $r = Invoke-Capture $cmd
-    if ($r.Code -eq 0) { Write-Log ("已安排一次性重试：{0}（第 {1}/{2} 次）" -f $st, $nextRetry, $MaxRetry); return }
-    Write-Log ("重试命令失败[{0}]：{1}" -f $r.Code, $r.Out) 'WARN'
-  }
-  Write-Log "安排重试全部失败" 'ERROR'
+  Register-RetryTask -ScriptPath (Join-Path $ScriptDir 'workbuddy-checkin.ps1') -RetryTask $RetryTask `
+    -NextRetry $nextRetry -MaxRetry $MaxRetry -DryRun:$DryRun
 }
-
 function Restore-Foreground($prev) { if ($prev -ne [IntPtr]::Zero) { [void][WB]::ForceForeground($prev) } }
 
 # ---------------- 主流程 ----------------
@@ -764,7 +486,7 @@ if ($info) {
 }
 
 if (-not $info.IsSignPage) {
-  [void](Save-DebugShot $hwnd 'nofuel')
+  [void](Save-WindowShot $hwnd 'nofuel')
   Write-Log "没能唤出签到页，本轮放弃" 'ERROR'
   Register-Retry ($Retry + 1)
   Restore-Foreground $prevFg
@@ -827,7 +549,7 @@ if ($ok) {
   exit 0
 }
 
-[void](Save-DebugShot $hwnd 'unconfirmed')
+[void](Save-WindowShot $hwnd 'unconfirmed')
 Write-Log "本轮未确认成功，交给后续重试" 'ERROR'
 Register-Retry ($Retry + 1)
 Write-Log "=== 结束（failed） ==="

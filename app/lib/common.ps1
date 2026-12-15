@@ -32,6 +32,10 @@ public class WB {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, IntPtr e);
@@ -197,6 +201,18 @@ public class WB {
     Thread.Sleep(120);
   }
 
+  public static IntPtr Grab(IntPtr hwnd, out int w, out int h, out IntPtr screenDc, out IntPtr bmp) {
+    RECT r;
+    GetWindowRect(hwnd, out r);
+    w = r.Right - r.Left; h = r.Bottom - r.Top;
+    screenDc = GetDC(IntPtr.Zero);
+    IntPtr mem = CreateCompatibleDC(screenDc);
+    bmp = CreateCompatibleBitmap(screenDc, w, h);
+    SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screenDc, r.Left, r.Top, 0x00CC0020);
+    return mem;
+  }
+
   public static IntPtr GrabRect(int x, int y, int w, int h, out IntPtr screenDc, out IntPtr bmp) {
     screenDc = GetDC(IntPtr.Zero);
     IntPtr mem = CreateCompatibleDC(screenDc);
@@ -221,10 +237,26 @@ public class WB {
 Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 
 # ---------------- 日志 ----------------
+$script:LogMaxBytes = 1048576
+function Invoke-LogRotate {
+  param([string]$Path, [long]$MaxBytes = 1048576, [int]$Keep = 3)
+  try {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $len = (Get-Item -LiteralPath $Path).Length
+    if ($len -lt $MaxBytes) { return }
+    for ($i = $Keep - 1; $i -ge 1; $i--) {
+      $src = "$Path.$i"
+      if (Test-Path -LiteralPath $src) { Move-Item -LiteralPath $src -Destination "$Path.$($i + 1)" -Force }
+    }
+    Move-Item -LiteralPath $Path -Destination "$Path.1" -Force
+  } catch { }
+}
+
 function Write-Log {
   param([string]$Message, [string]$Level = 'INFO', [string]$LogPath)
   if (-not $LogPath) { $LogPath = $script:LogFile }
   $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+  Invoke-LogRotate -Path $LogPath -MaxBytes $script:LogMaxBytes
   Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
   Write-Host $line
 }
@@ -274,6 +306,8 @@ function Save-DebugShot {
     $img.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
     $img.Dispose()
     [WB]::ReleaseBitmap($mem, $sd, $bm)
+    # 调试截图只保留最近 30 张，避免无限堆积
+    try { Get-ChildItem -LiteralPath $Dir -Filter '*.png' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 30 | Remove-Item -Force } catch { }
     Write-Log "已保存截图：$file"
     return $file
   } catch { Write-Log "截图失败：$_" 'WARN'; return '' }
@@ -574,4 +608,46 @@ function Invoke-TrayIcon {
   Write-Log ("溢出区里也没找到名字含「{0}」的图标" -f $NamePattern) 'WARN'
   [WB]::Esc()
   return $false
+}
+
+# ---------------- 配置 ----------------
+# 读取签到配置（Time / JitterSeconds）。缺失或损坏时返回默认值。
+function Get-SignConfig {
+  param([string]$Path, [string]$DefTime = '09:00', [int]$DefJitter = 30)
+  $def = [pscustomobject]@{ Time = $DefTime; JitterSeconds = $DefJitter }
+  if (-not (Test-Path -LiteralPath $Path)) { return $def }
+  try {
+    $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $j.Time) { return $def }
+    if ($null -eq $j.JitterSeconds) { $j.JitterSeconds = $DefJitter }
+    return $j
+  } catch { return $def }
+}
+
+# ---------------- 一次性重试任务 ----------------
+function Register-RetryTask {
+  param(
+    [Parameter(Mandatory = $true)][string]$ScriptPath,
+    [Parameter(Mandatory = $true)][string]$RetryTask,
+    [int]$NextRetry,
+    [int]$MaxRetry = 3,
+    [int]$DelayMinutes = 20,
+    [switch]$DryRun
+  )
+  if ($DryRun) { return }
+  if ($NextRetry -ge $MaxRetry) { Write-Log "已达最大重试次数（$MaxRetry）" 'WARN'; return }
+  $when = (Get-Date).AddMinutes($DelayMinutes)
+  $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$ScriptPath"" -Now -Retry $NextRetry"
+  $st = $when.ToString('HH:mm')
+  $attempts = @(
+    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('yyyy/MM/dd')) /F",
+    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /SD $($when.ToString('MM/dd/yyyy')) /F",
+    "schtasks /Create /TN $RetryTask /TR ""$tr"" /SC ONCE /ST $st /F"
+  )
+  foreach ($cmd in $attempts) {
+    $r = Invoke-Capture $cmd
+    if ($r.Code -eq 0) { Write-Log ("已安排一次性重试：{0}（第 {1}/{2} 次）" -f $st, $NextRetry, $MaxRetry); return }
+    Write-Log ("重试命令失败[{0}]：{1}" -f $r.Code, $r.Out) 'WARN'
+  }
+  Write-Log '安排重试失败' 'ERROR'
 }

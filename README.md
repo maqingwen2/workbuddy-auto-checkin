@@ -1,4 +1,4 @@
-# WorkBuddy / 豆包 每日签到工具
+﻿# WorkBuddy / 豆包 每日签到工具
 
 Windows 本地自动化工具，按计划任务在每日固定时间完成两个客户端的签到：
 
@@ -35,7 +35,7 @@ Windows 本地自动化工具，按计划任务在每日固定时间完成两个
 
 双击 `启动.cmd`。该脚本会：
 
-1. 创建（或覆盖）两个计划任务：`WorkBuddyDailyCheckin`、`DoubaoDailyCheckin`；
+1. 创建两个计划任务（已存在时保持不变，不会改动你当前的启停设置）：`WorkBuddyDailyCheckin`、`DoubaoDailyCheckin`；
 2. 打开控制台窗口。
 
 控制台两个面板右上角均显示「任务：已启用」即安装成功。
@@ -140,7 +140,7 @@ Windows 本地自动化工具，按计划任务在每日固定时间完成两个
 
 ## 7. 故障排查
 
-日志位置：`data\checkin.log`（WorkBuddy）、`data\doubao.log`（豆包）；失败截图：`data\debug\`。
+日志位置：`data\checkin.log`（WorkBuddy）、`data\doubao.log`（豆包）；失败截图：`data\debug\`（只保留最近 30 张）；控制台刷新出错记在 `data\gui-error.log`。日志超过 1 MB 自动轮转，保留 3 份。
 
 退出码：
 
@@ -191,6 +191,7 @@ WorkBuddyCheckin/
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v10 | 2026-12-15 | 重构：公共函数统一到 lib\common.ps1；任务启停统一走 COM；启动器不再重置停用状态；日志轮转与增量解析；刷新异常不再静默 |
 | v9 | 2026-12-14 | 控制台修正：时间框初始化、启停改用 COM、历史合并排序、布局调整、时间冲突处理 |
 | v8 | 2026-12-09 | 新增豆包签到（悬浮球唤出 + OCR 定位），控制台改为双目标 |
 | v7 | 2026-11-26 | WorkBuddy 流程重构：签到页需先唤出，去除多余点击 |
