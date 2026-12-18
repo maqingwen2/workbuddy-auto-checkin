@@ -31,6 +31,31 @@ foreach ($d in @($DataDir, $DebugDir)) {
 $script:LogFile = $LogFile
 
 function Get-Config { Get-SignConfig -Path $ConfigFile -DefTime '09:30' -DefJitter 60 }
+# 菜单项「免费用豆包工作」的 OCR 容错匹配：实测会被读成「击兔0包工作」等
+function Find-DoubaoMenuItem($lines) {
+  $strict = Find-Line $lines @('免', '豆包', '工')
+  if ($strict) { return $strict }
+  $best = $null; $bestScore = 0
+  foreach ($ln in $lines) {
+    $n = [string]$ln.Norm
+    if (-not $n -or $n.Length -gt 12) { continue }
+    if ($n -match '订阅|登录|账号|退出|设置|更新|帮助|外观|升级|签到|额度') { continue }
+    $score = 0
+    foreach ($ch in @('免', '费', '用', '豆', '包', '工', '作')) { if ($n.Contains($ch)) { $score++ } }
+    if ($score -ge 3 -and $bestScore -lt $score) { $bestScore = $score; $best = $ln }
+  }
+  return $best
+}
+
+# 菜单是否已展开（靠其它菜单项判断）——用于避免重复点击账号区把菜单关掉
+function Test-MenuOpen($lines) {
+  foreach ($ln in $lines) {
+    $n = [string]$ln.Norm
+    if (-not $n -or $n.Length -gt 14) { continue }
+    if ($n -match '订阅|登录|添加账号|退出|外观设置|检查更新|帮助与更多') { return $true }
+  }
+  return $false
+}
 function Get-AppWindow {
   $h = [WB]::FindByTitleContains('豆包', 600, 400)
   if ($h -ne [IntPtr]::Zero) { return $h }
@@ -202,12 +227,16 @@ for ($try = 1; $try -le 2; $try++) {
 
   for ($mi = 0; $mi -lt 3; $mi++) {
     $lines = Get-OcrRegion $menuRegion.X1 $menuRegion.Y1 ($menuRegion.X2 - $menuRegion.X1) ($menuRegion.Y2 - $menuRegion.Y1)
-    $hit = Find-Line $lines @('免', '豆包', '工')
-    if (-not $hit) { $hit = Find-Line $lines @('豆包', '工') }
+    $hit = Find-DoubaoMenuItem $lines
     if ($hit) { break }
     Start-Sleep -Milliseconds 350
   }
   if ($hit) { break }
+  # 菜单其实已展开（能识别到其它菜单项）→ 绝不能再点账号区，否则会把菜单关掉
+  if (Test-MenuOpen $lines) {
+    Write-Log '菜单已展开但未匹配到目标项，不再重复点击账号区（避免关闭菜单）' 'WARN'
+    break
+  }
 }
 
 if ($hit) {
@@ -215,6 +244,8 @@ if ($hit) {
   $clickX = $hit.CX; $clickY = $hit.CY
 } else {
   $clickX = $r.Left + 101; $clickY = $accY - 187
+  # 留一张菜单区截图，便于以后排查 OCR 为什么没认出来
+  try { [void](Save-DebugShot $menuRegion.X1 $menuRegion.Y1 ($menuRegion.X2 - $menuRegion.X1) ($menuRegion.Y2 - $menuRegion.Y1) 'doubao-menu-fallback' $DebugDir) } catch { }
   Write-Log "未识别到菜单项，回退固定坐标 ($clickX,$clickY)" 'WARN'
 }
 
@@ -244,9 +275,12 @@ if (-not $panelReady) {
     [WB]::ClickAt($accX, $accY)
     Start-Sleep -Milliseconds 900
     $lines2 = Get-OcrRegion $menuRegion.X1 $menuRegion.Y1 ($menuRegion.X2 - $menuRegion.X1) ($menuRegion.Y2 - $menuRegion.Y1)
-    $hit2 = Find-Line $lines2 @('免', '豆包', '工')
-    if (-not $hit2) { $hit2 = Find-Line $lines2 @('豆包', '工') }
+    $hit2 = Find-DoubaoMenuItem $lines2
     if ($hit2) { break }
+    if (Test-MenuOpen $lines2) {
+      Write-Log '重试：菜单已展开但未匹配到目标项，不再重复点击账号区' 'WARN'
+      break
+    }
   }
   if ($hit2) {
     [WB]::ClickAt($hit2.CX, $hit2.CY)
